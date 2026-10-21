@@ -374,6 +374,9 @@ dz_hardware_module(SHELLY
           hardware/ShellyIdentify.cpp
           hardware/ShellyMapping.cpp
           hardware/ShellyScan.cpp)
+dz_hardware_module(ENIGMA2
+  TYPES HTYPE_Enigma2
+  SOURCES hardware/Enigma2.cpp)
 
 set(_dzhw_built)
 set(_dzhw_skipped)
