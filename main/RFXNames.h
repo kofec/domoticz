@@ -227,6 +227,7 @@ enum _eHardwareTypes {
 	HTYPE_Matter,				//129
 	HTYPE_Shelly,				//130
 	HTYPE_Enigma2,				//131
+	HTYPE_TuyaLocal,				//132
 	HTYPE_END
 };
 
