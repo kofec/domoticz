@@ -226,8 +226,12 @@ enum _eHardwareTypes {
 	HTYPE_MitsubishiWF,			//128
 	HTYPE_Matter,				//129
 	HTYPE_Shelly,				//130
-	HTYPE_Enigma2,				//131
-	HTYPE_TuyaLocal,				//132
+	// Out-of-tree types (kofec/domoticz openwrt branch): fixed numbers far
+	// above upstream, so the value stored in Hardware.Type does not move
+	// when upstream appends new types above. New upstream types go before
+	// this block.
+	HTYPE_Enigma2 = 230,		//230
+	HTYPE_TuyaLocal = 231,		//231
 	HTYPE_END
 };
 
