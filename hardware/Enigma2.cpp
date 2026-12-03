@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include <cinttypes>
 #include "Enigma2.h"
 #include "../main/Helper.h"
 #include "../main/Logger.h"
