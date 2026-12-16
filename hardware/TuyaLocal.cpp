@@ -91,7 +91,7 @@ bool CTuyaLocal::StartHardware()
 				}
 			}
 			if (!switchCode.empty())
-				m_cloudDevices.push_back({ device, MakeDomoticzId(device.id), switchCode });
+				m_cloudDevices.push_back({ device, MakeDomoticzId(device.id), switchCode, std::string(), 3.3 });
 		}
 		if (m_cloudDevices.empty())
 		{
@@ -100,10 +100,8 @@ bool CTuyaLocal::StartHardware()
 		}
 		Log(LOG_STATUS, "TinyTuya Cloud discovered %u account devices and %u supported switches (category cz)",
 			static_cast<unsigned int>(devices.size()), static_cast<unsigned int>(m_cloudDevices.size()));
-		m_address = m_cloudDevices.front().cloud.ip;
 		m_port = 6668;
-		m_deviceId = m_cloudDevices.front().cloud.id;
-		m_localKey = m_cloudDevices.front().cloud.localKey;
+		m_lastLanDiscovery = std::chrono::steady_clock::time_point{};
 	}
 	if (!m_cloudConfigured && (m_address.empty() || m_deviceId.empty() || m_localKey.size() != 16))
 	{
@@ -133,8 +131,16 @@ bool CTuyaLocal::StopHardware()
 
 void CTuyaLocal::Do_Work()
 {
-	Log(LOG_STATUS, "TinyTuya worker started for %s:%u (protocol %.1f, cloud poll %d s, LAN refresh %d s)",
-		m_address.c_str(), m_port, m_protocol, m_pollSeconds, m_localRefreshSeconds);
+	if (m_cloudConfigured)
+	{
+		Log(LOG_STATUS, "TinyTuya native worker started (%u switches, cloud poll %d s, LAN refresh %d s)",
+			static_cast<unsigned int>(m_cloudDevices.size()), m_pollSeconds, m_localRefreshSeconds);
+	}
+	else
+	{
+		Log(LOG_STATUS, "TinyTuya worker started for %s:%u (protocol %.1f, poll %d s)",
+			m_address.c_str(), m_port, m_protocol, m_pollSeconds);
+	}
 	while (!IsStopRequested(1000))
 	{
 		m_LastHeartbeat = mytime(nullptr);
@@ -267,13 +273,13 @@ void CTuyaLocal::PollCloud()
 void CTuyaLocal::PollLan()
 {
 	const auto pollDevice = [this](const std::string &id, const std::string &key, const std::string &address,
-		const std::string &dbId, const std::string &name) {
-		CTuyaLanClient client(id, key, m_protocol);
+		const double protocol, const std::string &dbId, const std::string &name) {
+		CTuyaLanClient client(id, key, protocol);
 		Json::Value dps;
 		std::string error;
 		if (!client.Query(address, m_port, dps, error))
 		{
-			Log(LOG_ERROR, "TinyTuya LAN query failed for %s: %s", name.c_str(), error.c_str());
+			Log(LOG_ERROR, "TinyTuya LAN query failed for %s (%s, v%.1f): %s", name.c_str(), address.c_str(), protocol, error.c_str());
 			return;
 		}
 		const std::string dp = std::to_string(m_switchDp);
@@ -286,11 +292,40 @@ void CTuyaLocal::PollLan()
 	};
 	if (m_cloudConfigured)
 	{
+		const bool missingLanIp = std::any_of(m_cloudDevices.begin(), m_cloudDevices.end(),
+			[](const ManagedDevice &device) { return device.lanIp.empty(); });
+		const auto now = std::chrono::steady_clock::now();
+		if (missingLanIp && (m_lastLanDiscovery == std::chrono::steady_clock::time_point{} ||
+			(now - m_lastLanDiscovery) >= std::chrono::seconds(300)))
+		{
+			m_lastLanDiscovery = now;
+			const auto discovered = CTuyaLanClient::Discover(6);
+			for (auto &device : m_cloudDevices)
+			{
+				const auto it = discovered.find(device.cloud.id);
+				if (it == discovered.end())
+					continue;
+				const bool changed = (device.lanIp != it->second.ip) || (device.lanProtocol != it->second.version);
+				device.lanIp = it->second.ip;
+				device.lanProtocol = it->second.version;
+				if (changed)
+				{
+					Log(LOG_STATUS, "TinyTuya LAN discovered %s at %s (protocol %.1f)",
+						device.cloud.name.c_str(), device.lanIp.c_str(), device.lanProtocol);
+				}
+			}
+		}
 		for (const auto &device : m_cloudDevices)
-			pollDevice(device.cloud.id, device.cloud.localKey, device.cloud.ip, device.domoticzId, device.cloud.name);
+		{
+			if (device.lanIp.empty())
+				continue;
+			if (device.lanProtocol != 3.3 && device.lanProtocol != 3.4)
+				continue;
+			pollDevice(device.cloud.id, device.cloud.localKey, device.lanIp, device.lanProtocol, device.domoticzId, device.cloud.name);
+		}
 		return;
 	}
-	pollDevice(m_deviceId, m_localKey, m_address, m_deviceId, m_Name);
+	pollDevice(m_deviceId, m_localKey, m_address, m_protocol, m_deviceId, m_Name);
 }
 
 bool CTuyaLocal::WriteToHardware(const char *pdata, const unsigned char /*length*/)

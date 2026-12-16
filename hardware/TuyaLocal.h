@@ -4,6 +4,7 @@
 #include "TuyaCloud.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <thread>
@@ -24,6 +25,8 @@ private:
 		TuyaCloudDevice cloud;
 		std::string domoticzId;
 		std::string switchCode;
+		std::string lanIp;
+		double lanProtocol = 3.3;
 	};
 
 	bool StartHardware() override;
@@ -54,6 +57,7 @@ private:
 	double m_protocol;
 	int m_switchDp;
 	bool m_cloudConfigured = false;
+	std::chrono::steady_clock::time_point m_lastLanDiscovery{};
 	std::atomic<int> m_secondsToPoll{ 1 };
 	std::atomic<int> m_secondsToLocalRefresh{ 1 };
 	std::shared_ptr<std::thread> m_thread;

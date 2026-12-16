@@ -134,7 +134,7 @@ bool CTuyaCloudClient::Request(const std::string &path, std::string &response, s
 	const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
 		std::chrono::system_clock::now().time_since_epoch()).count();
 	const std::string timestamp = std::to_string(milliseconds);
-	const bool tokenRequest = m_token.empty();
+	const bool tokenRequest = (path == "/v1.0/token?grant_type=1");
 	const std::string bodyHash = Sha256(body);
 	if (bodyHash.empty())
 	{

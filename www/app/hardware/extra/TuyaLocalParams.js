@@ -1,6 +1,6 @@
 extraHWValidateParams = function (data, validators) {
 	var settings = {};
-	try { settings = JSON.parse(data["extra"] || "{}"); } catch (e) { return false; }
+	try { settings = JSON.parse(data["extra"] || data["Extra"] || "{}"); } catch (e) { return false; }
 	if (!settings.search_device_id)
 		return false;
 	if ([0, 1, 2].indexOf(parseInt(data["Mode1"], 10)) < 0)
@@ -14,7 +14,7 @@ extraHWValidateParams = function (data, validators) {
 
 extraHWInitParams = function (data) {
 	var settings = {};
-	try { settings = JSON.parse(data["extra"] || "{}"); } catch (e) { settings = {}; }
+	try { settings = JSON.parse(data["Extra"] || data["extra"] || "{}"); } catch (e) { settings = {}; }
 	if (data["Mode1"] === "" || data["Mode1"] === 0) data["Mode1"] = 0;
 	if (data["Mode2"] === "" || data["Mode2"] === 0) data["Mode2"] = 1800;
 	if (data["Mode3"] === "") data["Mode3"] = 300;
@@ -37,6 +37,8 @@ extraHWUpdateParams = function (validators) {
 	data["Mode2"] = $("#hardwarecontent #divextrahwparams #tuyalocalcloudpoll").val();
 	data["Mode3"] = $("#hardwarecontent #divextrahwparams #tuyalocallan").val();
 	data["Mode4"] = $("#hardwarecontent #divextrahwparams #tuyalocaldebug").val();
+	data["Mode5"] = 0;
+	data["Mode6"] = 0;
 	var searchDeviceID = $.trim($("#hardwarecontent #divextrahwparams #tuyalocalsearch").val());
 	if (searchDeviceID === "") {
 		ShowNotify($.t("Please enter a Search DeviceID!"), 2500, true);
@@ -46,6 +48,6 @@ extraHWUpdateParams = function (validators) {
 		search_device_id: searchDeviceID,
 		refresh_ids: $.trim($("#hardwarecontent #divextrahwparams #tuyalocalrefresh").val())
 	});
-	if (!extraHWValidateParams(data, $.myglobals.Validators)) return false;
+	if (!extraHWValidateParams(data, validators)) return false;
 	return data;
 }

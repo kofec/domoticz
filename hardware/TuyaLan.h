@@ -1,7 +1,15 @@
 #pragma once
 
 #include <json/json.h>
+#include <map>
 #include <string>
+
+struct TuyaLanDevice
+{
+	std::string id;
+	std::string ip;
+	double version = 3.3;
+};
 
 // Small synchronous TinyTuya LAN client for protocol 3.3 and 3.4.
 // A client instance represents one transaction; 3.4 negotiates a fresh
@@ -14,6 +22,8 @@ public:
 
 	bool Query(const std::string &address, unsigned short port, Json::Value &dps, std::string &error);
 	bool SetDP(const std::string &address, unsigned short port, int dp, const Json::Value &value, std::string &error);
+
+	static std::map<std::string, TuyaLanDevice> Discover(int timeoutSeconds = 6);
 
 private:
 	std::string m_deviceId;

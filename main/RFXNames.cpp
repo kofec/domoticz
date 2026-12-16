@@ -288,7 +288,7 @@ static const STR_TABLE_SINGLE HardwareTypeTable[] = {
 	{ HTYPE_Matter, "Matter (python-matterjs-server)", "Matter" },
 	{ HTYPE_Shelly, "Shelly devices (local)", "Shelly" },
 	{ HTYPE_Enigma2, "Enigma2 receiver", "Enigma2" },
-	{ HTYPE_TuyaLocal, "TinyTuya (Cloud)", "TinyTuya" },
+	{ HTYPE_TuyaLocal, "TinyTuya (Cloud, native)", "TinyTuya" },
 	{ 0, nullptr, nullptr },
 };
 
@@ -4074,7 +4074,6 @@ bool IsNetworkDevice(const _eHardwareTypes htype)
 	case HTYPE_Matter:
 	case HTYPE_Shelly:
 	case HTYPE_Enigma2:
-	case HTYPE_TuyaLocal:
 		return true;
 	default:
 		return false;

@@ -1560,6 +1560,15 @@ namespace http
 				if (!result.empty() && (idx.empty() || (!idx.empty() && idx != result[0][0])))
 					return false;
 			}
+			else if (htype == HTYPE_TuyaLocal)
+			{
+				if (username.empty() || password.empty() || extra.empty())
+				{
+					if (error)
+						*error = "TinyTuya requires Access ID, Access Secret and Search DeviceID";
+					return false;
+				}
+			}
 			else if ((htype == HTYPE_Wunderground) || (htype == HTYPE_DarkSky) || (htype == HTYPE_VisualCrossing) || (htype == HTYPE_AccuWeather) || (htype == HTYPE_OpenWeatherMap) || (htype == HTYPE_ICYTHERMOSTAT) ||
 				(htype == HTYPE_TOONTHERMOSTAT) || (htype == HTYPE_AtagOne) || (htype == HTYPE_PVOUTPUT_INPUT) || (htype == HTYPE_NEST) || (htype == HTYPE_ANNATHERMOSTAT) ||
 				(htype == HTYPE_Tesla) || (htype == HTYPE_Mercedes) || (htype == HTYPE_Netatmo))

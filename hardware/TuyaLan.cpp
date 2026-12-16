@@ -1,7 +1,10 @@
 #include "stdafx.h"
 #include "TuyaLan.h"
 
+#include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/ip/udp.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
@@ -11,10 +14,15 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
+#ifndef _WIN32
+#include <sys/socket.h>
+#endif
 
 namespace
 {
@@ -349,6 +357,69 @@ bool BuildJson(const Json::Value &root, std::vector<uint8_t> &payload)
 	return !payload.empty();
 }
 
+std::string UdpBroadcastKey()
+{
+	static constexpr char SEED[] = "yGAdlopoPVldABfn";
+	unsigned char digest[EVP_MAX_MD_SIZE]{};
+	unsigned int length = 0;
+	if (EVP_Digest(SEED, sizeof(SEED) - 1, digest, &length, EVP_md5(), nullptr) != 1 || length != 16)
+		return {};
+	return std::string(reinterpret_cast<const char *>(digest), length);
+}
+
+bool ParseDiscoveryPacket(const uint8_t *data, size_t size, const std::string &senderIp, const std::string &udpKey, TuyaLanDevice &device)
+{
+	std::vector<uint8_t> raw(data, data + size);
+	TuyaFrame frame;
+	if (!UnpackFrame(raw, false, std::string(), frame) || frame.payload.empty())
+		return false;
+
+	std::string json;
+	if (frame.payload.size() >= 2 && frame.payload.front() == '{' && frame.payload.back() == '}')
+	{
+		json = String(frame.payload);
+	}
+	else
+	{
+		std::vector<uint8_t> plain;
+		if (!AesEcb(frame.payload, udpKey, false, true, plain))
+			return false;
+		json = String(plain);
+	}
+
+	Json::Value root;
+	Json::CharReaderBuilder builder;
+	std::string errors;
+	std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+	if (!reader->parse(json.data(), json.data() + json.size(), &root, &errors) || !root.isObject())
+		return false;
+
+	if (!root.isMember("gwId") || !root["gwId"].isString())
+		return false;
+	device.id = root["gwId"].asString();
+	if (device.id.empty())
+		return false;
+	device.ip = (root.isMember("ip") && root["ip"].isString() && !root["ip"].asString().empty())
+		? root["ip"].asString() : senderIp;
+	device.version = 3.3;
+	if (root.isMember("version"))
+	{
+		if (root["version"].isString())
+		{
+			const double parsed = std::strtod(root["version"].asString().c_str(), nullptr);
+			if (parsed > 0.0)
+				device.version = parsed;
+		}
+		else if (root["version"].isNumeric())
+		{
+			const double parsed = root["version"].asDouble();
+			if (parsed > 0.0)
+				device.version = parsed;
+		}
+	}
+	return !device.ip.empty();
+}
+
 } // namespace
 
 CTuyaLanClient::CTuyaLanClient(std::string deviceId, std::string localKey, double protocolVersion)
@@ -471,4 +542,92 @@ bool CTuyaLanClient::SetDP(const std::string &address, unsigned short port, int 
 		error = std::string("Tuya LAN error: ") + e.what();
 		return false;
 	}
+}
+
+std::map<std::string, TuyaLanDevice> CTuyaLanClient::Discover(int timeoutSeconds)
+{
+	std::map<std::string, TuyaLanDevice> discovered;
+	if (timeoutSeconds < 1)
+		timeoutSeconds = 1;
+	else if (timeoutSeconds > 30)
+		timeoutSeconds = 30;
+
+	const std::string udpKey = UdpBroadcastKey();
+	if (udpKey.size() != 16)
+		return discovered;
+
+	try
+	{
+		boost::asio::io_context io;
+		struct Listener
+		{
+			boost::asio::ip::udp::socket socket;
+			boost::asio::ip::udp::endpoint sender;
+			std::array<uint8_t, 2048> buffer{};
+			explicit Listener(boost::asio::io_context &ctx) : socket(ctx) {}
+		};
+
+		std::vector<std::unique_ptr<Listener>> listeners;
+		static constexpr unsigned short PORTS[] = { 6666, 6667 };
+		for (const unsigned short port : PORTS)
+		{
+			auto listener = std::make_unique<Listener>(io);
+			boost::system::error_code ec;
+			const boost::asio::ip::udp::endpoint ep(boost::asio::ip::udp::v4(), port);
+			listener->socket.open(ep.protocol(), ec);
+			if (ec)
+				continue;
+			listener->socket.set_option(boost::asio::ip::udp::socket::reuse_address(true), ec);
+#ifdef SO_REUSEPORT
+			int one = 1;
+			setsockopt(listener->socket.native_handle(), SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+			listener->socket.bind(ep, ec);
+			if (ec)
+				continue;
+			listeners.push_back(std::move(listener));
+		}
+
+		if (listeners.empty())
+			return discovered;
+
+		std::function<void(Listener *)> startReceive;
+		startReceive = [&](Listener *listener) {
+			listener->socket.async_receive_from(
+				boost::asio::buffer(listener->buffer), listener->sender,
+				[&, listener](const boost::system::error_code &ec, const std::size_t bytes) {
+					if (!ec && bytes > 0)
+					{
+						TuyaLanDevice dev;
+						if (ParseDiscoveryPacket(listener->buffer.data(), bytes,
+							listener->sender.address().to_string(), udpKey, dev))
+						{
+							discovered[dev.id] = std::move(dev);
+						}
+					}
+					if (ec != boost::asio::error::operation_aborted && listener->socket.is_open())
+						startReceive(listener);
+				});
+		};
+
+		for (auto &listener : listeners)
+			startReceive(listener.get());
+
+		boost::asio::steady_timer timer(io, std::chrono::seconds(timeoutSeconds));
+		timer.async_wait([&](const boost::system::error_code &) {
+			for (auto &listener : listeners)
+			{
+				boost::system::error_code ignored;
+				listener->socket.close(ignored);
+			}
+			io.stop();
+		});
+
+		io.run();
+	}
+	catch (const std::exception &)
+	{
+	}
+
+	return discovered;
 }
