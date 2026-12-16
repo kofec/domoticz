@@ -6,7 +6,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -20,6 +19,7 @@ public:
 	~CTuyaLocal() override = default;
 
 	bool WriteToHardware(const char *pdata, unsigned char length) override;
+	bool SendSwitchCommand(const std::string &deviceId, int unit, const std::string &switchcmd);
 
 private:
 	enum class DeviceKind

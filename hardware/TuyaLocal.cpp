@@ -201,7 +201,7 @@ bool CTuyaLocal::StartHardware()
 				ManagedDevice managed;
 				managed.kind = DeviceKind::Switch;
 				managed.cloud = device;
-				managed.domoticzId = MakeDomoticzId(device.id);
+				managed.domoticzId = device.id;
 				managed.switchCode = switchCode;
 				if (specification["status"].isArray())
 				{
@@ -235,7 +235,7 @@ bool CTuyaLocal::StartHardware()
 				ManagedDevice managed;
 				managed.kind = DeviceKind::TempHumSensor;
 				managed.cloud = device;
-				managed.domoticzId = MakeDomoticzId(device.id);
+				managed.domoticzId = device.id;
 				if (specification["status"].isArray())
 				{
 					for (const auto &prop : specification["status"])
@@ -368,6 +368,24 @@ void CTuyaLocal::CreateDevices()
 	{
 		for (const auto &device : m_cloudDevices)
 		{
+			const std::string legacyId = MakeDomoticzId(device.cloud.id);
+			if (legacyId != device.domoticzId)
+			{
+				const auto existingNew = m_sql.safe_query("SELECT ID FROM DeviceStatus WHERE (HardwareID==%d) AND (DeviceID=='%q')",
+					m_HwdID, device.domoticzId.c_str());
+				if (existingNew.empty())
+				{
+					const auto existingLegacy = m_sql.safe_query("SELECT ID FROM DeviceStatus WHERE (HardwareID==%d) AND (DeviceID=='%q')",
+						m_HwdID, legacyId.c_str());
+					if (!existingLegacy.empty())
+					{
+						m_sql.safe_query("UPDATE DeviceStatus SET DeviceID='%q' WHERE (HardwareID==%d) AND (DeviceID=='%q')",
+							device.domoticzId.c_str(), m_HwdID, legacyId.c_str());
+						Log(LOG_STATUS, "TinyTuya migrated DeviceID %s -> %s for %s",
+							legacyId.c_str(), device.domoticzId.c_str(), device.cloud.name.c_str());
+					}
+				}
+			}
 			if (device.kind == DeviceKind::Switch)
 			{
 				EnsureDevice(device.domoticzId, TUYA_LOCAL_UNIT_SWITCH, pTypeGeneralSwitch, sSwitchGeneralSwitch,
@@ -681,30 +699,23 @@ void CTuyaLocal::PollLan()
 	pollDevice(m_deviceId, m_localKey, m_address, m_protocol, m_deviceId, m_Name);
 }
 
-bool CTuyaLocal::WriteToHardware(const char *pdata, const unsigned char /*length*/)
+bool CTuyaLocal::SendSwitchCommand(const std::string &deviceId, const int unit, const std::string &switchcmd)
 {
-	const tRBUF *packet = reinterpret_cast<const tRBUF *>(pdata);
-	const _tGeneralSwitch *command = nullptr;
-	bool value;
-	if (packet->ICMND.packettype == pTypeGeneralSwitch)
-	{
-		command = reinterpret_cast<const _tGeneralSwitch *>(pdata);
-		if (command->unitcode != TUYA_LOCAL_UNIT_SWITCH)
-			return false;
-		if (command->cmnd == gswitch_sOn || command->cmnd == gswitch_sGroupOn)
-			value = true;
-		else if (command->cmnd == gswitch_sOff || command->cmnd == gswitch_sGroupOff)
-			value = false;
-		else
-			return false;
-	}
+	if (unit != TUYA_LOCAL_UNIT_SWITCH)
+		return false;
+	bool value = false;
+	if (switchcmd == "On")
+		value = true;
+	else if (switchcmd == "Off")
+		value = false;
 	else
 		return false;
 
 	if (m_cloudConfigured)
 	{
-		const auto device = std::find_if(m_cloudDevices.begin(), m_cloudDevices.end(), [command](const ManagedDevice &candidate) {
-			return candidate.kind == DeviceKind::Switch && MakeCommandId(candidate.domoticzId) == command->id;
+		const auto device = std::find_if(m_cloudDevices.begin(), m_cloudDevices.end(), [&deviceId](const ManagedDevice &candidate) {
+			return candidate.kind == DeviceKind::Switch &&
+				(candidate.domoticzId == deviceId || MakeDomoticzId(candidate.cloud.id) == deviceId);
 		});
 		if (device == m_cloudDevices.end())
 			return false;
@@ -725,7 +736,37 @@ bool CTuyaLocal::WriteToHardware(const char *pdata, const unsigned char /*length
 		Log(LOG_ERROR, "TinyTuya LAN command failed: %s", error.c_str());
 		return false;
 	}
-	UpdateSwitch(m_deviceId, m_Name, value);
+	UpdateSwitch(deviceId, m_Name, value);
 	m_secondsToPoll = 1;
 	return true;
+}
+
+bool CTuyaLocal::WriteToHardware(const char *pdata, const unsigned char /*length*/)
+{
+	const tRBUF *packet = reinterpret_cast<const tRBUF *>(pdata);
+	const _tGeneralSwitch *command = nullptr;
+	std::string switchcmd;
+	if (packet->ICMND.packettype == pTypeGeneralSwitch)
+	{
+		command = reinterpret_cast<const _tGeneralSwitch *>(pdata);
+		if (command->cmnd == gswitch_sOn || command->cmnd == gswitch_sGroupOn)
+			switchcmd = "On";
+		else if (command->cmnd == gswitch_sOff || command->cmnd == gswitch_sGroupOff)
+			switchcmd = "Off";
+		else
+			return false;
+	}
+	else
+		return false;
+
+	if (m_cloudConfigured)
+	{
+		const auto device = std::find_if(m_cloudDevices.begin(), m_cloudDevices.end(), [command](const ManagedDevice &candidate) {
+			return candidate.kind == DeviceKind::Switch && MakeCommandId(MakeDomoticzId(candidate.cloud.id)) == command->id;
+		});
+		if (device == m_cloudDevices.end())
+			return false;
+		return SendSwitchCommand(device->domoticzId, command->unitcode, switchcmd);
+	}
+	return SendSwitchCommand(m_deviceId, command->unitcode, switchcmd);
 }

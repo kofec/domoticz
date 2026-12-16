@@ -12333,6 +12333,13 @@ MainWorker::eSwitchLightReturnCode MainWorker::SwitchLightInt(const std::vector<
 		return (bret == true) ? SL_OK : SL_ERROR;
 	}
 #endif
+#ifdef WITH_HW_TUYALAN
+	if (pHardware->HwdType == HTYPE_TuyaLocal)
+	{
+		bool bret = ((CTuyaLocal*)m_hardwaredevices[hindex])->SendSwitchCommand(sd[1], Unit, switchcmd);
+		return (bret == true) ? SL_OK : SL_ERROR;
+	}
+#endif
 
 	switch (dType)
 	{
