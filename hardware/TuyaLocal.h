@@ -59,10 +59,11 @@ private:
 	void CreateDevices();
 	void EnsureDevice(const std::string &deviceId, unsigned char unit, unsigned char devType, unsigned char subType,
 		int switchType, int nValue, const char *sValue, const std::string &name, int used,
-		const std::map<std::string, std::string> &options = {});
+		int customImage = 0, const std::string &rawOptions = std::string());
 	void UpdateSwitch(const std::string &deviceId, const std::string &deviceName, bool on);
 	void UpdateSensor(const std::string &deviceId, unsigned char unit, const std::string &deviceName,
 		int nValue, const std::string &sValue, unsigned char batteryLevel);
+	void UpdateKwh(const std::string &deviceId, const std::string &deviceName, double watts, unsigned char batteryLevel);
 	bool IsSwitchOn(const Json::Value &value) const;
 	static std::string MakeDomoticzId(const std::string &deviceId);
 	static int32_t MakeCommandId(const std::string &domoticzId);

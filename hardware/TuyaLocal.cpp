@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
+#include <ctime>
 #include <utility>
 
 namespace
@@ -25,7 +26,9 @@ constexpr unsigned char TUYA_LOCAL_UNIT_TEMP_HUM = 3;
 constexpr unsigned char TUYA_LOCAL_UNIT_CURRENT_A = 11;
 constexpr unsigned char TUYA_LOCAL_UNIT_POWER_W = 12;
 constexpr unsigned char TUYA_LOCAL_UNIT_VOLTAGE_V = 13;
+constexpr unsigned char TUYA_LOCAL_UNIT_KWH = 14;
 constexpr unsigned char TUYA_LOCAL_UNIT_CURRENT_MA = 15;
+constexpr int TUYA_LOCAL_SWITCH_IMAGE = 9;
 
 void ParsePropertyValues(const Json::Value &prop, int &scale, std::string &unit)
 {
@@ -329,16 +332,34 @@ void CTuyaLocal::Do_Work()
 
 void CTuyaLocal::EnsureDevice(const std::string &deviceId, const unsigned char unit, const unsigned char devType,
 	const unsigned char subType, const int switchType, const int nValue, const char *sValue, const std::string &name,
-	const int used, const std::map<std::string, std::string> &options)
+	const int used, const int customImage, const std::string &rawOptions)
 {
-	const auto rows = m_sql.safe_query("SELECT ID FROM DeviceStatus WHERE (HardwareID==%d) AND (DeviceID=='%q') AND (Unit==%d)",
+	const auto rows = m_sql.safe_query("SELECT ID, SubType, CustomImage, Options FROM DeviceStatus WHERE (HardwareID==%d) AND (DeviceID=='%q') AND (Unit==%d)",
 		m_HwdID, deviceId.c_str(), unit);
 	if (!rows.empty())
+	{
+		if (devType == pTypeGeneralSwitch && subType == sSwitchGeneralSwitch &&
+			atoi(rows[0][1].c_str()) == sSwitchTypeAC && atoi(rows[0][2].c_str()) == 0)
+		{
+			m_sql.safe_query("UPDATE DeviceStatus SET SubType=%d, CustomImage=%d WHERE ID=%s",
+				static_cast<int>(subType), customImage, rows[0][0].c_str());
+		}
+		if (!rawOptions.empty() && devType == pTypeGeneral && subType == sTypeCustom &&
+			rows[0][3] != rawOptions)
+		{
+			m_sql.safe_query("UPDATE DeviceStatus SET Options='%q' WHERE ID=%s",
+				rawOptions.c_str(), rows[0][0].c_str());
+		}
 		return;
+	}
 	const uint64_t rowId = m_sql.InsertDevice(m_HwdID, 0, deviceId.c_str(), unit, devType, subType,
 		switchType, nValue, sValue, name, 12, 255, used);
-	if (!options.empty() && rowId != static_cast<uint64_t>(-1))
-		m_sql.SetDeviceOptions(rowId, options);
+	if (rowId == static_cast<uint64_t>(-1))
+		return;
+	if (customImage != 0)
+		m_sql.safe_query("UPDATE DeviceStatus SET CustomImage=%d WHERE ID=%llu", customImage, static_cast<unsigned long long>(rowId));
+	if (!rawOptions.empty())
+		m_sql.safe_query("UPDATE DeviceStatus SET Options='%q' WHERE ID=%llu", rawOptions.c_str(), static_cast<unsigned long long>(rowId));
 }
 
 void CTuyaLocal::CreateDevices()
@@ -349,12 +370,14 @@ void CTuyaLocal::CreateDevices()
 		{
 			if (device.kind == DeviceKind::Switch)
 			{
-				EnsureDevice(device.domoticzId, TUYA_LOCAL_UNIT_SWITCH, pTypeGeneralSwitch, sSwitchTypeAC,
-					STYPE_OnOff, 0, "0", device.cloud.name, 1);
+				EnsureDevice(device.domoticzId, TUYA_LOCAL_UNIT_SWITCH, pTypeGeneralSwitch, sSwitchGeneralSwitch,
+					STYPE_OnOff, 0, "0", device.cloud.name, 1, TUYA_LOCAL_SWITCH_IMAGE);
 				if (!device.powerProp.code.empty())
 				{
 					EnsureDevice(device.domoticzId, TUYA_LOCAL_UNIT_POWER_W, pTypeUsage, sTypeElectric,
 						0, 0, "0", device.cloud.name + " (W)", 1);
+					EnsureDevice(device.domoticzId, TUYA_LOCAL_UNIT_KWH, pTypeGeneral, sTypeKwh,
+						0, 0, "0;0", device.cloud.name + " (kWh)", 1);
 				}
 				if (!device.voltageProp.code.empty())
 				{
@@ -366,7 +389,7 @@ void CTuyaLocal::CreateDevices()
 					if (device.currentProp.unit == "mA")
 					{
 						EnsureDevice(device.domoticzId, TUYA_LOCAL_UNIT_CURRENT_MA, pTypeGeneral, sTypeCustom,
-							0, 0, "0", device.cloud.name + " (mA)", 1, { { "Custom", "1;mA" } });
+							0, 0, "0", device.cloud.name + " (mA)", 1, 0, "1;mA");
 					}
 					else
 					{
@@ -470,6 +493,31 @@ void CTuyaLocal::UpdateSensor(const std::string &deviceId, const unsigned char u
 		m_mainworker.sOnDeviceReceived(m_HwdID, rowId, devname, nullptr);
 }
 
+void CTuyaLocal::UpdateKwh(const std::string &deviceId, const std::string &deviceName,
+	const double watts, const unsigned char batteryLevel)
+{
+	int nVal = 0;
+	std::string prevSVal;
+	struct tm lastTm{};
+	double totalWh = 0.0;
+	if (m_sql.GetLastValue(m_HwdID, deviceId.c_str(), TUYA_LOCAL_UNIT_KWH, pTypeGeneral, sTypeKwh, nVal, prevSVal, lastTm))
+	{
+		const size_t sep = prevSVal.find(';');
+		if (sep != std::string::npos && sep + 1 < prevSVal.size())
+			totalWh = std::strtod(prevSVal.c_str() + sep + 1, nullptr);
+		lastTm.tm_isdst = -1;
+		const time_t lastTime = std::mktime(&lastTm);
+		if (lastTime != static_cast<time_t>(-1))
+		{
+			const double dt = std::difftime(mytime(nullptr), lastTime);
+			if (dt > 0.0 && dt <= 86400.0 && watts >= 0.0)
+				totalWh += watts * (dt / 3600.0);
+		}
+	}
+	const std::string sVal = FormatDouble(watts, 1) + ";" + FormatDouble(totalWh, 2);
+	UpdateSensor(deviceId, TUYA_LOCAL_UNIT_KWH, deviceName, 0, sVal, batteryLevel);
+}
+
 void CTuyaLocal::Poll()
 {
 	if (m_cloudConfigured)
@@ -511,6 +559,7 @@ void CTuyaLocal::PollCloud()
 					const double watts = ScaleValue(raw, device.powerProp.scale);
 					UpdateSensor(device.domoticzId, TUYA_LOCAL_UNIT_POWER_W, device.cloud.name, 0,
 						FormatDouble(watts, std::max(1, device.powerProp.scale)), batteryLevel);
+					UpdateKwh(device.domoticzId, device.cloud.name, watts, batteryLevel);
 				}
 				else if (!device.voltageProp.code.empty() && code == device.voltageProp.code && JsonToDouble(item["value"], raw))
 				{
