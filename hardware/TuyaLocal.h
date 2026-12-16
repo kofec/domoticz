@@ -6,7 +6,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -20,11 +22,30 @@ public:
 	bool WriteToHardware(const char *pdata, unsigned char length) override;
 
 private:
+	enum class DeviceKind
+	{
+		Switch,
+		TempHumSensor,
+	};
+
+	struct PropertySpec
+	{
+		std::string code;
+		int scale = 0;
+		std::string unit;
+	};
+
 	struct ManagedDevice
 	{
+		DeviceKind kind = DeviceKind::Switch;
 		TuyaCloudDevice cloud;
 		std::string domoticzId;
 		std::string switchCode;
+		PropertySpec tempProp;
+		PropertySpec humProp;
+		PropertySpec powerProp;
+		PropertySpec voltageProp;
+		PropertySpec currentProp;
 		std::string lanIp;
 		double lanProtocol = 3.3;
 	};
@@ -36,7 +57,12 @@ private:
 	void PollCloud();
 	void PollLan();
 	void CreateDevices();
+	void EnsureDevice(const std::string &deviceId, unsigned char unit, unsigned char devType, unsigned char subType,
+		int switchType, int nValue, const char *sValue, const std::string &name, int used,
+		const std::map<std::string, std::string> &options = {});
 	void UpdateSwitch(const std::string &deviceId, const std::string &deviceName, bool on);
+	void UpdateSensor(const std::string &deviceId, unsigned char unit, const std::string &deviceName,
+		int nValue, const std::string &sValue, unsigned char batteryLevel);
 	bool IsSwitchOn(const Json::Value &value) const;
 	static std::string MakeDomoticzId(const std::string &deviceId);
 	static int32_t MakeCommandId(const std::string &domoticzId);

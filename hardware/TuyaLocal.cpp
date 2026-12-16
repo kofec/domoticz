@@ -4,19 +4,117 @@
 #include "TuyaLan.h"
 #include "hardwaretypes.h"
 #include "../main/Logger.h"
+#include "../main/RFXNames.h"
+#include "../main/RFXtrx.h"
 #include "../main/SQLHelper.h"
 #include "../main/mainworker.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <cstdio>
 #include <utility>
 
 namespace
 {
-constexpr int TUYA_LOCAL_UNIT_SWITCH = 1;
+constexpr unsigned char TUYA_LOCAL_UNIT_SWITCH = 1;
+constexpr unsigned char TUYA_LOCAL_UNIT_TEMP = 1;
+constexpr unsigned char TUYA_LOCAL_UNIT_HUM = 2;
+constexpr unsigned char TUYA_LOCAL_UNIT_TEMP_HUM = 3;
+constexpr unsigned char TUYA_LOCAL_UNIT_CURRENT_A = 11;
+constexpr unsigned char TUYA_LOCAL_UNIT_POWER_W = 12;
+constexpr unsigned char TUYA_LOCAL_UNIT_VOLTAGE_V = 13;
+constexpr unsigned char TUYA_LOCAL_UNIT_CURRENT_MA = 15;
+
+void ParsePropertyValues(const Json::Value &prop, int &scale, std::string &unit)
+{
+	scale = 0;
+	unit.clear();
+	if (!prop.isObject() || !prop.isMember("values") || !prop["values"].isString())
+		return;
+	const std::string raw = prop["values"].asString();
+	if (raw.empty())
+		return;
+	Json::Value parsed;
+	Json::CharReaderBuilder builder;
+	std::string errors;
+	std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+	if (!reader->parse(raw.data(), raw.data() + raw.size(), &parsed, &errors) || !parsed.isObject())
+		return;
+	if (parsed.isMember("scale") && parsed["scale"].isInt())
+		scale = std::max(0, std::min(4, parsed["scale"].asInt()));
+	if (parsed.isMember("unit") && parsed["unit"].isString())
+		unit = parsed["unit"].asString();
 }
+
+bool JsonToDouble(const Json::Value &value, double &out)
+{
+	if (value.isNumeric())
+	{
+		out = value.asDouble();
+		return true;
+	}
+	if (value.isString())
+	{
+		const std::string text = value.asString();
+		if (text.empty())
+			return false;
+		char *end = nullptr;
+		out = std::strtod(text.c_str(), &end);
+		return end != text.c_str();
+	}
+	return false;
+}
+
+double ScaleValue(const double raw, const int scale)
+{
+	return scale > 0 ? raw / std::pow(10.0, scale) : raw;
+}
+
+std::string FormatDouble(const double value, const int decimals)
+{
+	char buf[32];
+	snprintf(buf, sizeof(buf), "%.*f", std::max(0, std::min(4, decimals)), value);
+	return buf;
+}
+
+unsigned char ParseBatteryLevel(const Json::Value &status)
+{
+	if (!status.isArray())
+		return 255;
+	for (const auto &item : status)
+	{
+		if (!item.isObject() || !item.isMember("code") || !item["code"].isString() || !item.isMember("value"))
+			continue;
+		const std::string code = item["code"].asString();
+		if (code == "battery_state" && item["value"].isString())
+		{
+			std::string state = item["value"].asString();
+			std::transform(state.begin(), state.end(), state.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			if (state == "high")
+				return 100;
+			if (state == "middle")
+				return 50;
+			if (state == "low")
+				return 5;
+		}
+		else if (code == "battery_percentage" || code == "va_battery" || code == "residual_electricity")
+		{
+			double val = 0.0;
+			if (JsonToDouble(item["value"], val))
+				return static_cast<unsigned char>(std::max(0L, std::min(100L, std::lround(val))));
+		}
+		else if (code == "battery")
+		{
+			double val = 0.0;
+			if (JsonToDouble(item["value"], val))
+				return static_cast<unsigned char>(std::max(0L, std::min(100L, std::lround(val * 10.0))));
+		}
+	}
+	return 255;
+}
+} // namespace
 
 CTuyaLocal::CTuyaLocal(const int ID, std::string address, const unsigned short port, std::string deviceId, std::string localKey,
 	const int pollSeconds, const int protocol, const int switchDp)
@@ -65,41 +163,109 @@ bool CTuyaLocal::StartHardware()
 			Log(LOG_ERROR, "TinyTuya Cloud device discovery failed: %s", error.c_str());
 			return false;
 		}
+		m_cloudDevices.clear();
+		unsigned int switchCount = 0;
+		unsigned int sensorCount = 0;
 		for (const auto &device : devices)
 		{
-			if (device.category != "cz")
+			if (device.category != "cz" && device.category != "wsdcg")
 				continue;
 			Json::Value specification;
 			if (!m_cloud->GetSpecification(device.id, specification, error))
 			{
-				Log(LOG_ERROR, "TinyTuya could not read switch capabilities for %s: %s", device.name.c_str(), error.c_str());
+				Log(LOG_ERROR, "TinyTuya could not read capabilities for %s: %s", device.name.c_str(), error.c_str());
 				continue;
 			}
-			std::string switchCode;
-			if (specification["functions"].isArray())
+			if (device.category == "cz")
 			{
-				for (const auto &function : specification["functions"])
+				std::string switchCode;
+				if (specification["functions"].isArray())
 				{
-					if (!function.isObject() || !function["code"].isString())
-						continue;
-					const std::string code = function["code"].asString();
-					if (code == "switch" || code == "switch_1" || code == "switch_on")
+					for (const auto &function : specification["functions"])
 					{
-						switchCode = code;
-						break;
+						if (!function.isObject() || !function["code"].isString())
+							continue;
+						const std::string code = function["code"].asString();
+						if (code == "switch" || code == "switch_1" || code == "switch_on")
+						{
+							switchCode = code;
+							break;
+						}
 					}
 				}
+				if (switchCode.empty())
+					continue;
+				ManagedDevice managed;
+				managed.kind = DeviceKind::Switch;
+				managed.cloud = device;
+				managed.domoticzId = MakeDomoticzId(device.id);
+				managed.switchCode = switchCode;
+				if (specification["status"].isArray())
+				{
+					for (const auto &prop : specification["status"])
+					{
+						if (!prop.isObject() || !prop["code"].isString())
+							continue;
+						const std::string code = prop["code"].asString();
+						if (code == "cur_power")
+						{
+							managed.powerProp.code = code;
+							ParsePropertyValues(prop, managed.powerProp.scale, managed.powerProp.unit);
+						}
+						else if (code == "cur_voltage")
+						{
+							managed.voltageProp.code = code;
+							ParsePropertyValues(prop, managed.voltageProp.scale, managed.voltageProp.unit);
+						}
+						else if (code == "cur_current")
+						{
+							managed.currentProp.code = code;
+							ParsePropertyValues(prop, managed.currentProp.scale, managed.currentProp.unit);
+						}
+					}
+				}
+				m_cloudDevices.push_back(std::move(managed));
+				++switchCount;
 			}
-			if (!switchCode.empty())
-				m_cloudDevices.push_back({ device, MakeDomoticzId(device.id), switchCode, std::string(), 3.3 });
+			else if (device.category == "wsdcg")
+			{
+				ManagedDevice managed;
+				managed.kind = DeviceKind::TempHumSensor;
+				managed.cloud = device;
+				managed.domoticzId = MakeDomoticzId(device.id);
+				if (specification["status"].isArray())
+				{
+					for (const auto &prop : specification["status"])
+					{
+						if (!prop.isObject() || !prop["code"].isString())
+							continue;
+						const std::string code = prop["code"].asString();
+						if (managed.tempProp.code.empty() && (code == "va_temperature" || code == "temp_current" || code == "local_temp"))
+						{
+							managed.tempProp.code = code;
+							ParsePropertyValues(prop, managed.tempProp.scale, managed.tempProp.unit);
+						}
+						else if (managed.humProp.code.empty() && (code == "va_humidity" || code == "humidity_value" || code == "local_hum" || code == "humidity"))
+						{
+							managed.humProp.code = code;
+							ParsePropertyValues(prop, managed.humProp.scale, managed.humProp.unit);
+						}
+					}
+				}
+				if (!managed.tempProp.code.empty() || !managed.humProp.code.empty())
+				{
+					m_cloudDevices.push_back(std::move(managed));
+					++sensorCount;
+				}
+			}
 		}
 		if (m_cloudDevices.empty())
 		{
-			Log(LOG_ERROR, "TinyTuya Cloud returned no LAN switch in the initial native category (cz)");
+			Log(LOG_ERROR, "TinyTuya Cloud returned no supported devices (categories: cz, wsdcg)");
 			return false;
 		}
-		Log(LOG_STATUS, "TinyTuya Cloud discovered %u account devices and %u supported switches (category cz)",
-			static_cast<unsigned int>(devices.size()), static_cast<unsigned int>(m_cloudDevices.size()));
+		Log(LOG_STATUS, "TinyTuya Cloud discovered %u account devices (%u switches, %u temp/hum sensors)",
+			static_cast<unsigned int>(devices.size()), switchCount, sensorCount);
 		m_port = 6668;
 		m_lastLanDiscovery = std::chrono::steady_clock::time_point{};
 	}
@@ -133,7 +299,7 @@ void CTuyaLocal::Do_Work()
 {
 	if (m_cloudConfigured)
 	{
-		Log(LOG_STATUS, "TinyTuya native worker started (%u switches, cloud poll %d s, LAN refresh %d s)",
+		Log(LOG_STATUS, "TinyTuya native worker started (%u devices, cloud poll %d s, LAN refresh %d s)",
 			static_cast<unsigned int>(m_cloudDevices.size()), m_pollSeconds, m_localRefreshSeconds);
 	}
 	else
@@ -161,18 +327,74 @@ void CTuyaLocal::Do_Work()
 	Log(LOG_STATUS, "TinyTuya LAN worker stopped");
 }
 
+void CTuyaLocal::EnsureDevice(const std::string &deviceId, const unsigned char unit, const unsigned char devType,
+	const unsigned char subType, const int switchType, const int nValue, const char *sValue, const std::string &name,
+	const int used, const std::map<std::string, std::string> &options)
+{
+	const auto rows = m_sql.safe_query("SELECT ID FROM DeviceStatus WHERE (HardwareID==%d) AND (DeviceID=='%q') AND (Unit==%d)",
+		m_HwdID, deviceId.c_str(), unit);
+	if (!rows.empty())
+		return;
+	const uint64_t rowId = m_sql.InsertDevice(m_HwdID, 0, deviceId.c_str(), unit, devType, subType,
+		switchType, nValue, sValue, name, 12, 255, used);
+	if (!options.empty() && rowId != static_cast<uint64_t>(-1))
+		m_sql.SetDeviceOptions(rowId, options);
+}
+
 void CTuyaLocal::CreateDevices()
 {
 	if (m_cloudConfigured)
 	{
 		for (const auto &device : m_cloudDevices)
 		{
-			const auto rows = m_sql.safe_query("SELECT ID FROM DeviceStatus WHERE (HardwareID==%d) AND (DeviceID=='%q') AND (Unit==%d)",
-				m_HwdID, device.domoticzId.c_str(), TUYA_LOCAL_UNIT_SWITCH);
-			if (!rows.empty())
-				continue;
-			m_sql.InsertDevice(m_HwdID, 0, device.domoticzId.c_str(), TUYA_LOCAL_UNIT_SWITCH, pTypeGeneralSwitch, sSwitchTypeAC,
-				STYPE_OnOff, 0, "0", device.cloud.name, 12, 255, 1);
+			if (device.kind == DeviceKind::Switch)
+			{
+				EnsureDevice(device.domoticzId, TUYA_LOCAL_UNIT_SWITCH, pTypeGeneralSwitch, sSwitchTypeAC,
+					STYPE_OnOff, 0, "0", device.cloud.name, 1);
+				if (!device.powerProp.code.empty())
+				{
+					EnsureDevice(device.domoticzId, TUYA_LOCAL_UNIT_POWER_W, pTypeUsage, sTypeElectric,
+						0, 0, "0", device.cloud.name + " (W)", 1);
+				}
+				if (!device.voltageProp.code.empty())
+				{
+					EnsureDevice(device.domoticzId, TUYA_LOCAL_UNIT_VOLTAGE_V, pTypeGeneral, sTypeVoltage,
+						0, 0, "0", device.cloud.name + " (V)", 1);
+				}
+				if (!device.currentProp.code.empty())
+				{
+					if (device.currentProp.unit == "mA")
+					{
+						EnsureDevice(device.domoticzId, TUYA_LOCAL_UNIT_CURRENT_MA, pTypeGeneral, sTypeCustom,
+							0, 0, "0", device.cloud.name + " (mA)", 1, { { "Custom", "1;mA" } });
+					}
+					else
+					{
+						EnsureDevice(device.domoticzId, TUYA_LOCAL_UNIT_CURRENT_A, pTypeGeneral, sTypeCurrent,
+							0, 0, "0", device.cloud.name + " (A)", 1);
+					}
+				}
+			}
+			else if (device.kind == DeviceKind::TempHumSensor)
+			{
+				const bool hasTemp = !device.tempProp.code.empty();
+				const bool hasHum = !device.humProp.code.empty();
+				if (hasTemp)
+				{
+					EnsureDevice(device.domoticzId, TUYA_LOCAL_UNIT_TEMP, pTypeTEMP, sTypeTEMP5,
+						0, 0, "0.0", device.cloud.name + " (Temperature)", hasHum ? 0 : 1);
+				}
+				if (hasHum)
+				{
+					EnsureDevice(device.domoticzId, TUYA_LOCAL_UNIT_HUM, pTypeHUM, sTypeHUM1,
+						0, 0, "0", device.cloud.name + " (Humidity)", 0);
+				}
+				if (hasTemp && hasHum)
+				{
+					EnsureDevice(device.domoticzId, TUYA_LOCAL_UNIT_TEMP_HUM, pTypeTEMP_HUM, sTypeTH5,
+						0, 0, "0.0;0;0", device.cloud.name + " (Temperature + Humidity)", 1);
+				}
+			}
 		}
 		return;
 	}
@@ -233,6 +455,21 @@ void CTuyaLocal::UpdateSwitch(const std::string &deviceId, const std::string &de
 		m_mainworker.sOnDeviceReceived(m_HwdID, rowId, devname, nullptr);
 }
 
+void CTuyaLocal::UpdateSensor(const std::string &deviceId, const unsigned char unit, const std::string &deviceName,
+	const int nValue, const std::string &sValue, const unsigned char batteryLevel)
+{
+	const auto rows = m_sql.safe_query("SELECT DeviceID, Type, SubType, Name FROM DeviceStatus WHERE (HardwareID==%d) AND (DeviceID=='%q') AND (Unit==%d)",
+		m_HwdID, deviceId.c_str(), unit);
+	if (rows.empty())
+		return;
+	std::string devname = rows[0][3];
+	const uint64_t rowId = m_sql.UpdateValue(m_HwdID, 0, rows[0][0].c_str(), unit,
+		static_cast<unsigned char>(atoi(rows[0][1].c_str())), static_cast<unsigned char>(atoi(rows[0][2].c_str())),
+		12, batteryLevel, nValue, sValue.c_str(), devname, false, deviceName.c_str());
+	if (rowId != static_cast<uint64_t>(-1))
+		m_mainworker.sOnDeviceReceived(m_HwdID, rowId, devname, nullptr);
+}
+
 void CTuyaLocal::Poll()
 {
 	if (m_cloudConfigured)
@@ -256,15 +493,80 @@ void CTuyaLocal::PollCloud()
 		}
 		if (!status.isArray())
 			continue;
-		for (const auto &item : status)
+		const unsigned char batteryLevel = ParseBatteryLevel(status);
+		if (device.kind == DeviceKind::Switch)
 		{
-			if (!item.isObject() || !item.isMember("code") || !item["code"].isString() || !item.isMember("value"))
-				continue;
-			const std::string code = item["code"].asString();
-			if (code == device.switchCode)
+			for (const auto &item : status)
 			{
-				UpdateSwitch(device.domoticzId, device.cloud.name, IsSwitchOn(item["value"]));
-				break;
+				if (!item.isObject() || !item.isMember("code") || !item["code"].isString() || !item.isMember("value"))
+					continue;
+				const std::string code = item["code"].asString();
+				double raw = 0.0;
+				if (code == device.switchCode)
+				{
+					UpdateSwitch(device.domoticzId, device.cloud.name, IsSwitchOn(item["value"]));
+				}
+				else if (!device.powerProp.code.empty() && code == device.powerProp.code && JsonToDouble(item["value"], raw))
+				{
+					const double watts = ScaleValue(raw, device.powerProp.scale);
+					UpdateSensor(device.domoticzId, TUYA_LOCAL_UNIT_POWER_W, device.cloud.name, 0,
+						FormatDouble(watts, std::max(1, device.powerProp.scale)), batteryLevel);
+				}
+				else if (!device.voltageProp.code.empty() && code == device.voltageProp.code && JsonToDouble(item["value"], raw))
+				{
+					const double volts = ScaleValue(raw, device.voltageProp.scale);
+					UpdateSensor(device.domoticzId, TUYA_LOCAL_UNIT_VOLTAGE_V, device.cloud.name, 0,
+						FormatDouble(volts, std::max(1, device.voltageProp.scale)), batteryLevel);
+				}
+				else if (!device.currentProp.code.empty() && code == device.currentProp.code && JsonToDouble(item["value"], raw))
+				{
+					const double current = ScaleValue(raw, device.currentProp.scale);
+					const unsigned char unit = (device.currentProp.unit == "mA") ? TUYA_LOCAL_UNIT_CURRENT_MA : TUYA_LOCAL_UNIT_CURRENT_A;
+					UpdateSensor(device.domoticzId, unit, device.cloud.name, 0,
+						FormatDouble(current, device.currentProp.scale), batteryLevel);
+				}
+			}
+		}
+		else if (device.kind == DeviceKind::TempHumSensor)
+		{
+			bool hasTempVal = false;
+			bool hasHumVal = false;
+			double tempVal = 0.0;
+			int humVal = 0;
+			for (const auto &item : status)
+			{
+				if (!item.isObject() || !item.isMember("code") || !item["code"].isString() || !item.isMember("value"))
+					continue;
+				const std::string code = item["code"].asString();
+				double raw = 0.0;
+				if (!device.tempProp.code.empty() && code == device.tempProp.code && JsonToDouble(item["value"], raw))
+				{
+					tempVal = ScaleValue(raw, device.tempProp.scale);
+					hasTempVal = true;
+				}
+				else if (!device.humProp.code.empty() && code == device.humProp.code && JsonToDouble(item["value"], raw))
+				{
+					humVal = static_cast<int>(std::max(0L, std::min(100L, std::lround(ScaleValue(raw, device.humProp.scale)))));
+					hasHumVal = true;
+				}
+			}
+			const int tempDecimals = std::max(1, device.tempProp.scale);
+			if (hasTempVal)
+			{
+				UpdateSensor(device.domoticzId, TUYA_LOCAL_UNIT_TEMP, device.cloud.name, 0,
+					FormatDouble(tempVal, tempDecimals), batteryLevel);
+			}
+			if (hasHumVal)
+			{
+				const int humStat = static_cast<int>(Get_Humidity_Level(static_cast<unsigned char>(humVal)));
+				UpdateSensor(device.domoticzId, TUYA_LOCAL_UNIT_HUM, device.cloud.name, humVal,
+					std::to_string(humStat), batteryLevel);
+			}
+			if (hasTempVal && hasHumVal)
+			{
+				const int humStat = static_cast<int>(Get_Humidity_Level(static_cast<unsigned char>(humVal)));
+				const std::string sVal = FormatDouble(tempVal, tempDecimals) + ";" + std::to_string(humVal) + ";" + std::to_string(humStat);
+				UpdateSensor(device.domoticzId, TUYA_LOCAL_UNIT_TEMP_HUM, device.cloud.name, 0, sVal, batteryLevel);
 			}
 		}
 	}
@@ -293,7 +595,7 @@ void CTuyaLocal::PollLan()
 	if (m_cloudConfigured)
 	{
 		const bool missingLanIp = std::any_of(m_cloudDevices.begin(), m_cloudDevices.end(),
-			[](const ManagedDevice &device) { return device.lanIp.empty(); });
+			[](const ManagedDevice &device) { return device.kind == DeviceKind::Switch && device.lanIp.empty(); });
 		const auto now = std::chrono::steady_clock::now();
 		if (missingLanIp && (m_lastLanDiscovery == std::chrono::steady_clock::time_point{} ||
 			(now - m_lastLanDiscovery) >= std::chrono::seconds(300)))
@@ -302,6 +604,8 @@ void CTuyaLocal::PollLan()
 			const auto discovered = CTuyaLanClient::Discover(6);
 			for (auto &device : m_cloudDevices)
 			{
+				if (device.kind != DeviceKind::Switch)
+					continue;
 				const auto it = discovered.find(device.cloud.id);
 				if (it == discovered.end())
 					continue;
@@ -317,7 +621,7 @@ void CTuyaLocal::PollLan()
 		}
 		for (const auto &device : m_cloudDevices)
 		{
-			if (device.lanIp.empty())
+			if (device.kind != DeviceKind::Switch || device.lanIp.empty())
 				continue;
 			if (device.lanProtocol != 3.3 && device.lanProtocol != 3.4)
 				continue;
@@ -351,7 +655,7 @@ bool CTuyaLocal::WriteToHardware(const char *pdata, const unsigned char /*length
 	if (m_cloudConfigured)
 	{
 		const auto device = std::find_if(m_cloudDevices.begin(), m_cloudDevices.end(), [command](const ManagedDevice &candidate) {
-			return MakeCommandId(candidate.domoticzId) == command->id;
+			return candidate.kind == DeviceKind::Switch && MakeCommandId(candidate.domoticzId) == command->id;
 		});
 		if (device == m_cloudDevices.end())
 			return false;
