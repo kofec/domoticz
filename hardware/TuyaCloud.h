@@ -2,6 +2,7 @@
 
 #include <json/json.h>
 #include <chrono>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,7 @@ public:
 
 	bool GetDevices(const std::string &searchDeviceId, std::vector<TuyaCloudDevice> &devices, std::string &error);
 	bool GetSpecification(const std::string &deviceId, Json::Value &result, std::string &error);
+	bool GetDpMapping(const std::string &deviceId, std::map<std::string, int> &codeToDp, std::string &error);
 	bool GetStatus(const std::string &deviceId, Json::Value &result, std::string &error);
 	bool SendCommand(const std::string &deviceId, const std::string &code, const Json::Value &value, std::string &error);
 

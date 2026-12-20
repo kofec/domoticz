@@ -4,6 +4,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <vector>
 
 struct TuyaLanDevice
 {
@@ -21,7 +22,8 @@ class CTuyaLanClient
 public:
 	CTuyaLanClient(std::string deviceId, std::string localKey, double protocolVersion);
 
-	bool Query(const std::string &address, unsigned short port, Json::Value &dps, std::string &error);
+	bool Query(const std::string &address, unsigned short port, Json::Value &dps, std::string &error,
+		const std::vector<int> &updateDps = {});
 	bool SetDP(const std::string &address, unsigned short port, int dp, const Json::Value &value, std::string &error);
 
 	static std::map<std::string, TuyaLanDevice> Discover(int timeoutSeconds = 12,

@@ -276,6 +276,68 @@ bool CTuyaCloudClient::GetSpecification(const std::string &deviceId, Json::Value
 	return result.isObject();
 }
 
+bool CTuyaCloudClient::GetDpMapping(const std::string &deviceId, std::map<std::string, int> &codeToDp, std::string &error)
+{
+	codeToDp.clear();
+	std::string response;
+	Json::Value root;
+	if (Request("/v2.0/cloud/thing/" + PathSegment(deviceId) + "/model", response, error) &&
+		ParseSuccessfulResponse(response, root, error) &&
+		root.isMember("result") && root["result"].isObject() &&
+		root["result"].isMember("model") && root["result"]["model"].isString())
+	{
+		const std::string modelText = root["result"]["model"].asString();
+		Json::Value model;
+		Json::CharReaderBuilder builder;
+		std::string parseError;
+		std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+		if (reader->parse(modelText.data(), modelText.data() + modelText.size(), &model, &parseError) &&
+			model.isObject() && model["services"].isArray())
+		{
+			for (const auto &service : model["services"])
+			{
+				if (!service.isObject() || !service["properties"].isArray())
+					continue;
+				for (const auto &prop : service["properties"])
+				{
+					if (!prop.isObject() || !prop["code"].isString() || !prop["abilityId"].isInt())
+						continue;
+					const int dpId = prop["abilityId"].asInt();
+					const std::string code = prop["code"].asString();
+					if (dpId > 0 && !code.empty())
+						codeToDp[code] = dpId;
+				}
+			}
+		}
+	}
+	if (!codeToDp.empty())
+		return true;
+
+	response.clear();
+	root = Json::Value();
+	if (Request("/v1.1/devices/" + PathSegment(deviceId) + "/specifications", response, error) &&
+		ParseSuccessfulResponse(response, root, error) &&
+		root.isMember("result") && root["result"].isObject())
+	{
+		const Json::Value &res = root["result"];
+		for (const char *section : { "functions", "status" })
+		{
+			if (!res[section].isArray())
+				continue;
+			for (const auto &item : res[section])
+			{
+				if (!item.isObject() || !item["code"].isString() || !item["dp_id"].isInt())
+					continue;
+				const int dpId = item["dp_id"].asInt();
+				const std::string code = item["code"].asString();
+				if (dpId > 0 && !code.empty())
+					codeToDp[code] = dpId;
+			}
+		}
+	}
+	return !codeToDp.empty();
+}
+
 bool CTuyaCloudClient::GetStatus(const std::string &deviceId, Json::Value &result, std::string &error)
 {
 	std::string response;

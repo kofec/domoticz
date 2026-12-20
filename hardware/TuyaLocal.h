@@ -42,6 +42,7 @@ private:
 		std::string code;
 		int scale = 0;
 		std::string unit;
+		int dpId = 0;
 	};
 
 	struct ManagedDevice
@@ -50,6 +51,7 @@ private:
 		TuyaCloudDevice cloud;
 		std::string domoticzId;
 		std::string switchCode;
+		int switchDp = 1;
 		PropertySpec tempProp;
 		PropertySpec humProp;
 		PropertySpec powerProp;
@@ -58,6 +60,11 @@ private:
 		std::string lanIp;
 		double lanProtocol = 3.3;
 		LanState lanState = LanState::Unknown;
+		std::chrono::steady_clock::time_point lastLanSuccess{};
+		int lanConsecutiveFailures = 0;
+		bool lanCoversAll = false;
+		bool lanCoverageLogged = false;
+		bool cloudSkippedByLan = false;
 	};
 
 	bool StartHardware() override;

@@ -265,7 +265,7 @@ bool MakeCommand(unsigned int sequence, uint32_t command, const std::vector<uint
 		return PackFrame(sequence, command, payload, true, key, frame);
 	}
 
-	if (command != 3 && command != 4 && command != 5 && command != 9 && command != 16 && command != 18)
+	if (command != 3 && command != 4 && command != 5 && command != 9 && command != 16)
 	{
 		std::vector<uint8_t> encrypted;
 		if (!AesEcb(payload, key, true, true, encrypted))
@@ -444,13 +444,15 @@ CTuyaLanClient::CTuyaLanClient(std::string deviceId, std::string localKey, doubl
 {
 }
 
-bool CTuyaLanClient::Query(const std::string &address, unsigned short port, Json::Value &dps, std::string &error)
+bool CTuyaLanClient::Query(const std::string &address, unsigned short port, Json::Value &dps, std::string &error,
+	const std::vector<int> &updateDps)
 {
 	if (m_deviceId.empty() || m_localKey.size() != 16 || (m_protocolVersion != 3.3 && m_protocolVersion != 3.4))
 	{
 		error = "TinyTuya requires a device ID, 16-character local key and protocol 3.3 or 3.4";
 		return false;
 	}
+	bool tryUpdateDps = !updateDps.empty();
 	const auto attemptOnce = [&]() -> bool {
 		m_sequence = 1;
 		try
@@ -466,6 +468,46 @@ bool CTuyaLanClient::Query(const std::string &address, unsigned short port, Json
 			{
 				error = "Tuya 3.4 session-key negotiation failed";
 				return false;
+			}
+			Json::Value merged(Json::objectValue);
+			const auto mergeDps = [&merged](const Json::Value &src) {
+				if (!src.isObject())
+					return;
+				for (const auto &member : src.getMemberNames())
+					merged[member] = src[member];
+			};
+			if (tryUpdateDps)
+			{
+				Json::Value updJson(Json::objectValue);
+				Json::Value dpArray(Json::arrayValue);
+				for (const int dpId : updateDps)
+				{
+					if (dpId > 0)
+						dpArray.append(dpId);
+				}
+				if (!dpArray.empty())
+				{
+					updJson["dpId"] = dpArray;
+					std::vector<uint8_t> updBody;
+					std::vector<uint8_t> updRequest;
+					if (BuildJson(updJson, updBody) &&
+						MakeCommand(m_sequence++, 18, updBody, m_protocolVersion, key, updRequest))
+					{
+						TuyaFrame updResponse;
+						if (!connection.Exchange(updRequest, Is34(m_protocolVersion), key, updResponse))
+						{
+							tryUpdateDps = false;
+							error = "Tuya UPDATEDPS request failed";
+							return false;
+						}
+						if (!updResponse.payload.empty())
+						{
+							Json::Value updDps;
+							if (DecodeStatus(m_protocolVersion, key, updResponse.payload, updDps))
+								mergeDps(updDps);
+						}
+					}
+				}
 			}
 			Json::Value query(Json::objectValue);
 			if (Is34(m_protocolVersion))
@@ -490,13 +532,38 @@ bool CTuyaLanClient::Query(const std::string &address, unsigned short port, Json
 				error = "Could not encode Tuya status request";
 				return false;
 			}
-			TuyaFrame response;
-			if (!connection.ExchangeNonEmpty(request, Is34(m_protocolVersion), key, response, 3) ||
-				!DecodeStatus(m_protocolVersion, key, response.payload, dps))
+			if (!connection.Send(request))
+			{
+				error = "Could not send Tuya status request";
+				return false;
+			}
+			bool gotQueryReply = false;
+			bool gotStatusFrame = false;
+			for (int i = 0; i < 4; ++i)
+			{
+				TuyaFrame response;
+				if (!connection.ReceiveFrame(Is34(m_protocolVersion), key, response))
+					break;
+				if (response.payload.empty())
+					continue;
+				Json::Value frameDps;
+				if (DecodeStatus(m_protocolVersion, key, response.payload, frameDps))
+				{
+					mergeDps(frameDps);
+					gotStatusFrame = true;
+					if (response.command == command)
+					{
+						gotQueryReply = true;
+						break;
+					}
+				}
+			}
+			if (!gotQueryReply && !gotStatusFrame)
 			{
 				error = "Tuya status response could not be verified or decoded";
 				return false;
 			}
+			dps = std::move(merged);
 			return true;
 		}
 		catch (const std::exception &e)
