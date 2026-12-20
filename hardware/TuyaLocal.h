@@ -28,6 +28,14 @@ private:
 		TempHumSensor,
 	};
 
+	enum class LanState
+	{
+		Unknown,
+		Available,
+		UnsupportedVersion,
+		NotFound,
+	};
+
 	struct PropertySpec
 	{
 		std::string code;
@@ -48,6 +56,7 @@ private:
 		PropertySpec currentProp;
 		std::string lanIp;
 		double lanProtocol = 3.3;
+		LanState lanState = LanState::Unknown;
 	};
 
 	bool StartHardware() override;
@@ -63,7 +72,7 @@ private:
 	void UpdateSwitch(const std::string &deviceId, const std::string &deviceName, bool on);
 	void UpdateSensor(const std::string &deviceId, unsigned char unit, const std::string &deviceName,
 		int nValue, const std::string &sValue, unsigned char batteryLevel);
-	void UpdateKwh(const std::string &deviceId, const std::string &deviceName, double watts, unsigned char batteryLevel);
+	double UpdateKwh(const std::string &deviceId, const std::string &deviceName, double watts, unsigned char batteryLevel);
 	bool IsSwitchOn(const Json::Value &value) const;
 	static std::string MakeDomoticzId(const std::string &deviceId);
 	static int32_t MakeCommandId(const std::string &domoticzId);
