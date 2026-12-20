@@ -308,7 +308,7 @@ bool DecodeStatus(double version, const std::string &key, std::vector<uint8_t> p
 	std::string errors;
 	const std::string json = String(payload);
 	std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
-	if (!reader->parse(json.data(), json.data() + json.size(), &root, &errors))
+	if (!reader->parse(json.data(), json.data() + json.size(), &root, &errors) || !root.isObject())
 		return false;
 	if (root.isMember("dps"))
 		dps = root["dps"];

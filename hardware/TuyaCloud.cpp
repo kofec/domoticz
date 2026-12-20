@@ -51,7 +51,7 @@ std::string Hmac(const std::string &key, const std::string &value)
 
 std::string JsonString(const Json::Value &value, const char *name)
 {
-	return value.isMember(name) && value[name].isString() ? value[name].asString() : std::string();
+	return value.isObject() && value.isMember(name) && value[name].isString() ? value[name].asString() : std::string();
 }
 
 std::string PathSegment(const std::string &value)
@@ -102,7 +102,7 @@ bool CTuyaCloudClient::ParseSuccessfulResponse(const std::string &response, Json
 	{
 		const std::string message = JsonString(root, "msg");
 		std::string code;
-		if (root.isMember("code"))
+		if (root.isObject() && root.isMember("code"))
 		{
 			if (root["code"].isString())
 				code = root["code"].asString();
