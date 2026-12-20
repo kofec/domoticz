@@ -1,5 +1,40 @@
 <table class="display" id="hardwareparamstuyalocal" border="0" cellpadding="0" cellspacing="20">
-	<tr><td colspan="2"><span data-i18n="Connect TinyTuya to the Tuya IoT Cloud account. Devices from the account are discovered using the Search DeviceID.">Connect TinyTuya to the Tuya IoT Cloud account. Devices from the account are discovered using the Search DeviceID.</span></td></tr>
+	<tr>
+		<td colspan="2">
+			<h2>TinyTuya (Cloud, native C++)</h2>
+			<p>
+				Native C++ driver using the Tuya IoT Cloud Platform account. For account setup see
+				<a href="https://github.com/jasonacox/tinytuya" target="_blank" rel="noopener noreferrer">https://github.com/jasonacox/tinytuya</a>
+				(step 3) or the PDF guide
+				<a href="https://github.com/jasonacox/tinytuya/files/8145832/Tuya.IoT.API.Setup.pdf" target="_blank" rel="noopener noreferrer">Tuya.IoT.API.Setup.pdf</a>.
+			</p>
+			<h3>Features</h3>
+			<ul style="list-style-type:square">
+				<li>Native C++ implementation (no Python runtime required, minimal RAM usage).</li>
+				<li>Automatic account device discovery via Tuya IoT Cloud using a single Search DeviceID.</li>
+				<li>On/Off switch control, power/voltage/current/kWh metering, temperature/humidity and battery reporting.</li>
+				<li>Uses the full Tuya Cloud device ID as Domoticz DeviceID (compatible with the Python TinyTUYA plugin).</li>
+				<li>Optional local LAN discovery (UDP 6666/6667) and local polling for protocol v3.3 and v3.4 switches.</li>
+			</ul>
+			<h3>Supported devices</h3>
+			<ul style="list-style-type:square">
+				<li><b>Switches / Smart Plugs (<code>cz</code>):</b> On/Off switch (Unit 1) plus optional Power W (Unit 12), Voltage V (Unit 13), Energy kWh (Unit 14), and Current mA/A (Unit 15 / 11).</li>
+				<li><b>Temperature &amp; Humidity sensors (<code>wsdcg</code>):</b> Temperature (Unit 1), Humidity (Unit 2), and combined Temp+Hum (Unit 3) with battery level (cloud-only).</li>
+			</ul>
+			<h3>Configuration</h3>
+			<ul style="list-style-type:square">
+				<li>Enter your <b>Region</b>, <b>Access ID</b> (Client ID), <b>Access Secret</b> (Client Secret), and one <b>Search DeviceID</b> from your Tuya IoT account. Keep the <i>Data Timeout</i> setting disabled.</li>
+				<li>A DeviceID can be found in your Tuya IoT account: <i>Cloud &rarr; your project &rarr; Devices &rarr; Device ID</i>. This single ID is used to resolve your account UID and discover all devices.</li>
+				<li>Set <b>API Polling interval</b> carefully to avoid exhausting your Tuya Cloud API call quota (15&ndash;30 minutes is recommended for standard accounts).</li>
+				<li><b>Local connection (LAN):</b> listens for Tuya UDP broadcasts (ports 6666/6667) in the same network segment to discover switch LAN IPs and protocol versions (3.3/3.4). Devices not seen on the LAN or using protocol v3.5 remain on cloud polling; startup/scan status is logged under <i>Status</i>.</li>
+				<li><b>Debug:</b> controls extra diagnostic logs (<i>Status</i> logs UDP scan summaries; <i>All</i> logs every Tuya UDP broadcast seen on the LAN). Regular Cloud/LAN parameter update lines are controlled by the hardware <i>LogLevel &rarr; Info</i> checkbox.</li>
+			</ul>
+			<p>
+				If your subscription to the cloud development plan has expired, you can extend it
+				<a href="https://iot.tuya.com/cloud/products/apply-extension" target="_blank" rel="noopener noreferrer">HERE</a>.
+			</p>
+		</td>
+	</tr>
 	<tr valign="top">
 		<td align="right" style="width:150px"><label for="tuyalocalregion"><span data-i18n="Region">Region</span>:</label></td>
 		<td><select id="tuyalocalregion" class="combobox ui-corner-all"><option value="0">EU</option><option value="1">US</option><option value="2">CN</option></select></td>
