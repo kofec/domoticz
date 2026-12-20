@@ -95,6 +95,7 @@ private:
 	int m_switchDp;
 	bool m_cloudConfigured = false;
 	std::mutex m_lanMutex;
+	std::mutex m_lanIoMutex;
 	std::chrono::steady_clock::time_point m_lastLanDiscovery{};
 	std::atomic<int> m_secondsToPoll{ 1 };
 	std::atomic<int> m_secondsToLocalRefresh{ 1 };

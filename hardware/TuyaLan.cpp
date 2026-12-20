@@ -18,6 +18,7 @@
 #include <ctime>
 #include <functional>
 #include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
 #ifndef _WIN32
@@ -187,17 +188,12 @@ public:
 
 	bool IsOpen() { return m_stream && m_stream.socket().is_open(); }
 
-	bool Exchange(const std::vector<uint8_t> &request, bool useHmac, const std::string &key, TuyaFrame &response)
+	bool ReceiveFrame(bool useHmac, const std::string &key, TuyaFrame &response)
 	{
 		if (!IsOpen())
 			return false;
-		m_stream.expires_after(TUYA_TIMEOUT);
-		m_stream.write(reinterpret_cast<const char *>(request.data()), static_cast<std::streamsize>(request.size()));
-		m_stream.flush();
-		if (!m_stream)
-			return false;
-
 		std::array<uint8_t, TUYA_HEADER_SIZE> header{};
+		m_stream.expires_after(TUYA_TIMEOUT);
 		m_stream.read(reinterpret_cast<char *>(header.data()), static_cast<std::streamsize>(header.size()));
 		if (m_stream.gcount() != static_cast<std::streamsize>(header.size()) || Get32(header.data()) != TUYA_PREFIX)
 			return false;
@@ -212,6 +208,27 @@ public:
 		if (m_stream.gcount() != static_cast<std::streamsize>(length))
 			return false;
 		return UnpackFrame(frame, useHmac, key, response);
+	}
+
+	bool Exchange(const std::vector<uint8_t> &request, bool useHmac, const std::string &key, TuyaFrame &response)
+	{
+		if (!Send(request))
+			return false;
+		return ReceiveFrame(useHmac, key, response);
+	}
+
+	bool ExchangeNonEmpty(const std::vector<uint8_t> &request, bool useHmac, const std::string &key, TuyaFrame &response, int maxFrames = 3)
+	{
+		if (!Send(request))
+			return false;
+		for (int i = 0; i < maxFrames; ++i)
+		{
+			if (!ReceiveFrame(useHmac, key, response))
+				return false;
+			if (!response.payload.empty())
+				return true;
+		}
+		return false;
 	}
 
 	bool Send(const std::vector<uint8_t> &request)
@@ -327,7 +344,7 @@ bool NegotiateSession(TuyaConnection &connection, unsigned int &sequence, const 
 	if (!MakeCommand(sequence++, 3, localNonce, 3.4, localKey, request))
 		return false;
 	TuyaFrame response;
-	if (!connection.Exchange(request, true, localKey, response))
+	if (!connection.ExchangeNonEmpty(request, true, localKey, response, 2))
 		return false;
 	std::vector<uint8_t> remoteNonce;
 	if (!DecodeSessionKeyResponse(localKey, response, localNonce, remoteNonce))
@@ -434,57 +451,68 @@ bool CTuyaLanClient::Query(const std::string &address, unsigned short port, Json
 		error = "TinyTuya requires a device ID, 16-character local key and protocol 3.3 or 3.4";
 		return false;
 	}
-	try
+	const auto attemptOnce = [&]() -> bool {
+		m_sequence = 1;
+		try
+		{
+			TuyaConnection connection(address, port);
+			if (!connection.IsOpen())
+			{
+				error = "Connection to the Tuya device failed";
+				return false;
+			}
+			std::string key = m_localKey;
+			if (Is34(m_protocolVersion) && !NegotiateSession(connection, m_sequence, m_localKey, key))
+			{
+				error = "Tuya 3.4 session-key negotiation failed";
+				return false;
+			}
+			Json::Value query(Json::objectValue);
+			if (Is34(m_protocolVersion))
+				query = Json::Value(Json::objectValue);
+			else
+			{
+				query["gwId"] = m_deviceId;
+				query["devId"] = m_deviceId;
+				query["uid"] = m_deviceId;
+				query["t"] = "0";
+			}
+			std::vector<uint8_t> body;
+			if (!BuildJson(query, body) && !Is34(m_protocolVersion))
+			{
+				error = "Could not encode Tuya status request";
+				return false;
+			}
+			std::vector<uint8_t> request;
+			const uint32_t command = Is34(m_protocolVersion) ? 16 : 10;
+			if (!MakeCommand(m_sequence++, command, body, m_protocolVersion, key, request))
+			{
+				error = "Could not encode Tuya status request";
+				return false;
+			}
+			TuyaFrame response;
+			if (!connection.ExchangeNonEmpty(request, Is34(m_protocolVersion), key, response, 3) ||
+				!DecodeStatus(m_protocolVersion, key, response.payload, dps))
+			{
+				error = "Tuya status response could not be verified or decoded";
+				return false;
+			}
+			return true;
+		}
+		catch (const std::exception &e)
+		{
+			error = std::string("Tuya LAN error: ") + e.what();
+			return false;
+		}
+	};
+	for (int attempt = 0; attempt < 2; ++attempt)
 	{
-		TuyaConnection connection(address, port);
-		if (!connection.IsOpen())
-		{
-			error = "Connection to the Tuya device failed";
-			return false;
-		}
-		std::string key = m_localKey;
-		if (Is34(m_protocolVersion) && !NegotiateSession(connection, m_sequence, m_localKey, key))
-		{
-			error = "Tuya 3.4 session-key negotiation failed";
-			return false;
-		}
-		Json::Value query(Json::objectValue);
-		if (Is34(m_protocolVersion))
-			query = Json::Value(Json::objectValue);
-		else
-		{
-			query["gwId"] = m_deviceId;
-			query["devId"] = m_deviceId;
-			query["uid"] = m_deviceId;
-			query["t"] = "0";
-		}
-		std::vector<uint8_t> body;
-		if (!BuildJson(query, body) && !Is34(m_protocolVersion))
-		{
-			error = "Could not encode Tuya status request";
-			return false;
-		}
-		std::vector<uint8_t> request;
-		const uint32_t command = Is34(m_protocolVersion) ? 16 : 10;
-		if (!MakeCommand(m_sequence++, command, body, m_protocolVersion, key, request))
-		{
-			error = "Could not encode Tuya status request";
-			return false;
-		}
-		TuyaFrame response;
-		if (!connection.Exchange(request, Is34(m_protocolVersion), key, response) ||
-			!DecodeStatus(m_protocolVersion, key, response.payload, dps))
-		{
-			error = "Tuya status response could not be verified or decoded";
-			return false;
-		}
-		return true;
+		if (attempt > 0)
+			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		if (attemptOnce())
+			return true;
 	}
-	catch (const std::exception &e)
-	{
-		error = std::string("Tuya LAN error: ") + e.what();
-		return false;
-	}
+	return false;
 }
 
 bool CTuyaLanClient::SetDP(const std::string &address, unsigned short port, int dp, const Json::Value &value, std::string &error)
@@ -494,54 +522,65 @@ bool CTuyaLanClient::SetDP(const std::string &address, unsigned short port, int 
 		error = "TinyTuya command configuration is invalid";
 		return false;
 	}
-	try
+	const auto attemptOnce = [&]() -> bool {
+		m_sequence = 1;
+		try
+		{
+			TuyaConnection connection(address, port);
+			if (!connection.IsOpen())
+			{
+				error = "Connection to the Tuya device failed";
+				return false;
+			}
+			std::string key = m_localKey;
+			if (Is34(m_protocolVersion) && !NegotiateSession(connection, m_sequence, m_localKey, key))
+			{
+				error = "Tuya 3.4 session-key negotiation failed";
+				return false;
+			}
+			Json::Value root(Json::objectValue);
+			if (Is34(m_protocolVersion))
+			{
+				root["protocol"] = 5;
+				root["t"] = static_cast<Json::Int64>(std::time(nullptr));
+				root["data"]["dps"][std::to_string(dp)] = value;
+			}
+			else
+			{
+				root["devId"] = m_deviceId;
+				root["uid"] = m_deviceId;
+				root["t"] = "0";
+				root["dps"][std::to_string(dp)] = value;
+			}
+			std::vector<uint8_t> body;
+			std::vector<uint8_t> request;
+			if (!BuildJson(root, body) || !MakeCommand(m_sequence++, Is34(m_protocolVersion) ? 13 : 7, body, m_protocolVersion, key, request))
+			{
+				error = "Could not encode Tuya command";
+				return false;
+			}
+			TuyaFrame response;
+			if (!connection.Exchange(request, Is34(m_protocolVersion), key, response))
+			{
+				error = "Tuya command was not acknowledged";
+				return false;
+			}
+			return true;
+		}
+		catch (const std::exception &e)
+		{
+			error = std::string("Tuya LAN error: ") + e.what();
+			return false;
+		}
+	};
+	for (int attempt = 0; attempt < 2; ++attempt)
 	{
-		TuyaConnection connection(address, port);
-		if (!connection.IsOpen())
-		{
-			error = "Connection to the Tuya device failed";
-			return false;
-		}
-		std::string key = m_localKey;
-		if (Is34(m_protocolVersion) && !NegotiateSession(connection, m_sequence, m_localKey, key))
-		{
-			error = "Tuya 3.4 session-key negotiation failed";
-			return false;
-		}
-		Json::Value root(Json::objectValue);
-		if (Is34(m_protocolVersion))
-		{
-			root["protocol"] = 5;
-			root["t"] = static_cast<Json::Int64>(std::time(nullptr));
-			root["data"]["dps"][std::to_string(dp)] = value;
-		}
-		else
-		{
-			root["devId"] = m_deviceId;
-			root["uid"] = m_deviceId;
-			root["t"] = "0";
-			root["dps"][std::to_string(dp)] = value;
-		}
-		std::vector<uint8_t> body;
-		std::vector<uint8_t> request;
-		if (!BuildJson(root, body) || !MakeCommand(m_sequence++, Is34(m_protocolVersion) ? 13 : 7, body, m_protocolVersion, key, request))
-		{
-			error = "Could not encode Tuya command";
-			return false;
-		}
-		TuyaFrame response;
-		if (!connection.Exchange(request, Is34(m_protocolVersion), key, response))
-		{
-			error = "Tuya command was not acknowledged";
-			return false;
-		}
-		return true;
+		if (attempt > 0)
+			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		if (attemptOnce())
+			return true;
 	}
-	catch (const std::exception &e)
-	{
-		error = std::string("Tuya LAN error: ") + e.what();
-		return false;
-	}
+	return false;
 }
 
 std::map<std::string, TuyaLanDevice> CTuyaLanClient::Discover(int timeoutSeconds, const std::set<std::string> &expectedIds)

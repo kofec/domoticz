@@ -703,10 +703,15 @@ void CTuyaLocal::PollLan()
 	const auto pollDevice = [this](const std::string &id, const std::string &key, const std::string &address,
 		const double protocol, const std::string &dbId, const std::string &name) {
 		const std::string label = DeviceLabel(name, id);
-		CTuyaLanClient client(id, key, protocol);
 		Json::Value dps;
 		std::string error;
-		if (!client.Query(address, m_port, dps, error))
+		bool ok = false;
+		{
+			std::lock_guard<std::mutex> ioLock(m_lanIoMutex);
+			CTuyaLanClient client(id, key, protocol);
+			ok = client.Query(address, m_port, dps, error);
+		}
+		if (!ok)
 		{
 			Log(LOG_ERROR, "TinyTuya LAN query failed for %s (%s, v%.1f): %s", label.c_str(), address.c_str(), protocol, error.c_str());
 			return;
@@ -846,14 +851,18 @@ bool CTuyaLocal::SendSwitchCommand(const std::string &deviceId, const int unit, 
 			}
 			if (lanState == LanState::Available && !lanIp.empty())
 			{
-				CTuyaLanClient client(device->cloud.id, device->cloud.localKey, lanProtocol);
 				std::string lanError;
-				if (client.SetDP(lanIp, m_port, m_switchDp, Json::Value(value), lanError))
+				bool lanOk = false;
+				{
+					std::lock_guard<std::mutex> ioLock(m_lanIoMutex);
+					CTuyaLanClient client(device->cloud.id, device->cloud.localKey, lanProtocol);
+					lanOk = client.SetDP(lanIp, m_port, m_switchDp, Json::Value(value), lanError);
+				}
+				if (lanOk)
 				{
 					UpdateSwitch(device->domoticzId, device->cloud.name, value);
 					Log(LOG_NORM, "LAN command %s (%s, v%.1f): dp%d=%s",
 						label.c_str(), lanIp.c_str(), lanProtocol, m_switchDp, value ? "On" : "Off");
-					m_secondsToLocalRefresh = 2;
 					return true;
 				}
 				Log(LOG_ERROR, "TinyTuya LAN command failed for %s (%s, v%.1f): %s (falling back to Cloud)",
@@ -872,16 +881,20 @@ bool CTuyaLocal::SendSwitchCommand(const std::string &deviceId, const int unit, 
 		m_secondsToPoll = 10;
 		return true;
 	}
-	CTuyaLanClient client(m_deviceId, m_localKey, m_protocol);
 	std::string error;
-	if (!client.SetDP(m_address, m_port, m_switchDp, Json::Value(value), error))
+	bool lanOk = false;
+	{
+		std::lock_guard<std::mutex> ioLock(m_lanIoMutex);
+		CTuyaLanClient client(m_deviceId, m_localKey, m_protocol);
+		lanOk = client.SetDP(m_address, m_port, m_switchDp, Json::Value(value), error);
+	}
+	if (!lanOk)
 	{
 		Log(LOG_ERROR, "TinyTuya LAN command failed: %s", error.c_str());
 		return false;
 	}
 	UpdateSwitch(deviceId, m_Name, value);
 	Log(LOG_NORM, "LAN command %s (%s): dp%d=%s", m_Name.c_str(), m_address.c_str(), m_switchDp, value ? "On" : "Off");
-	m_secondsToPoll = 2;
 	return true;
 }
 
