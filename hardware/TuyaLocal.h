@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -93,6 +94,7 @@ private:
 	double m_protocol;
 	int m_switchDp;
 	bool m_cloudConfigured = false;
+	std::mutex m_lanMutex;
 	std::chrono::steady_clock::time_point m_lastLanDiscovery{};
 	std::atomic<int> m_secondsToPoll{ 1 };
 	std::atomic<int> m_secondsToLocalRefresh{ 1 };

@@ -544,7 +544,7 @@ bool CTuyaLanClient::SetDP(const std::string &address, unsigned short port, int 
 	}
 }
 
-std::map<std::string, TuyaLanDevice> CTuyaLanClient::Discover(int timeoutSeconds)
+std::map<std::string, TuyaLanDevice> CTuyaLanClient::Discover(int timeoutSeconds, const std::set<std::string> &expectedIds)
 {
 	std::map<std::string, TuyaLanDevice> discovered;
 	if (timeoutSeconds < 1)
@@ -591,6 +591,17 @@ std::map<std::string, TuyaLanDevice> CTuyaLanClient::Discover(int timeoutSeconds
 		if (listeners.empty())
 			return discovered;
 
+		boost::asio::steady_timer timer(io, std::chrono::seconds(timeoutSeconds));
+		const auto stopDiscovery = [&]() {
+			timer.cancel();
+			for (auto &listener : listeners)
+			{
+				boost::system::error_code ignored;
+				listener->socket.close(ignored);
+			}
+			io.stop();
+		};
+
 		std::function<void(Listener *)> startReceive;
 		startReceive = [&](Listener *listener) {
 			listener->socket.async_receive_from(
@@ -603,6 +614,16 @@ std::map<std::string, TuyaLanDevice> CTuyaLanClient::Discover(int timeoutSeconds
 							listener->sender.address().to_string(), udpKey, dev))
 						{
 							discovered[dev.id] = std::move(dev);
+							if (!expectedIds.empty())
+							{
+								const bool allFound = std::all_of(expectedIds.begin(), expectedIds.end(),
+									[&](const std::string &id) { return discovered.find(id) != discovered.end(); });
+								if (allFound)
+								{
+									stopDiscovery();
+									return;
+								}
+							}
 						}
 					}
 					if (ec != boost::asio::error::operation_aborted && listener->socket.is_open())
@@ -613,14 +634,9 @@ std::map<std::string, TuyaLanDevice> CTuyaLanClient::Discover(int timeoutSeconds
 		for (auto &listener : listeners)
 			startReceive(listener.get());
 
-		boost::asio::steady_timer timer(io, std::chrono::seconds(timeoutSeconds));
-		timer.async_wait([&](const boost::system::error_code &) {
-			for (auto &listener : listeners)
-			{
-				boost::system::error_code ignored;
-				listener->socket.close(ignored);
-			}
-			io.stop();
+		timer.async_wait([&](const boost::system::error_code &ec) {
+			if (!ec)
+				stopDiscovery();
 		});
 
 		io.run();

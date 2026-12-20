@@ -2,6 +2,7 @@
 
 #include <json/json.h>
 #include <map>
+#include <set>
 #include <string>
 
 struct TuyaLanDevice
@@ -23,7 +24,8 @@ public:
 	bool Query(const std::string &address, unsigned short port, Json::Value &dps, std::string &error);
 	bool SetDP(const std::string &address, unsigned short port, int dp, const Json::Value &value, std::string &error);
 
-	static std::map<std::string, TuyaLanDevice> Discover(int timeoutSeconds = 6);
+	static std::map<std::string, TuyaLanDevice> Discover(int timeoutSeconds = 12,
+		const std::set<std::string> &expectedIds = {});
 
 private:
 	std::string m_deviceId;

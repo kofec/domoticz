@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <ctime>
+#include <set>
 #include <utility>
 
 namespace
@@ -722,14 +723,21 @@ void CTuyaLocal::PollLan()
 	};
 	if (m_cloudConfigured)
 	{
-		const bool missingLanIp = std::any_of(m_cloudDevices.begin(), m_cloudDevices.end(),
-			[](const ManagedDevice &device) { return device.kind == DeviceKind::Switch && device.lanIp.empty(); });
+		std::set<std::string> missingIds;
+		{
+			std::lock_guard<std::mutex> lock(m_lanMutex);
+			for (const auto &device : m_cloudDevices)
+			{
+				if (device.kind == DeviceKind::Switch && device.lanIp.empty())
+					missingIds.insert(device.cloud.id);
+			}
+		}
 		const auto now = std::chrono::steady_clock::now();
-		if (missingLanIp && (m_lastLanDiscovery == std::chrono::steady_clock::time_point{} ||
+		if (!missingIds.empty() && (m_lastLanDiscovery == std::chrono::steady_clock::time_point{} ||
 			(now - m_lastLanDiscovery) >= std::chrono::seconds(300)))
 		{
 			m_lastLanDiscovery = now;
-			const auto discovered = CTuyaLanClient::Discover(6);
+			const auto discovered = CTuyaLanClient::Discover(12, missingIds);
 			if (m_debugLevel >= 3)
 			{
 				Log(LOG_NORM, "TinyTuya LAN UDP scan found %u broadcast device(s)",
@@ -743,6 +751,7 @@ void CTuyaLocal::PollLan()
 						entry.second.id.c_str(), entry.second.ip.c_str(), entry.second.version);
 				}
 			}
+			std::lock_guard<std::mutex> lock(m_lanMutex);
 			for (auto &device : m_cloudDevices)
 			{
 				if (device.kind != DeviceKind::Switch)
@@ -782,9 +791,20 @@ void CTuyaLocal::PollLan()
 		}
 		for (const auto &device : m_cloudDevices)
 		{
-			if (device.kind != DeviceKind::Switch || device.lanState != LanState::Available || device.lanIp.empty())
+			if (device.kind != DeviceKind::Switch)
 				continue;
-			pollDevice(device.cloud.id, device.cloud.localKey, device.lanIp, device.lanProtocol, device.domoticzId, device.cloud.name);
+			std::string lanIp;
+			double lanProtocol = 3.3;
+			LanState lanState = LanState::Unknown;
+			{
+				std::lock_guard<std::mutex> lock(m_lanMutex);
+				lanIp = device.lanIp;
+				lanProtocol = device.lanProtocol;
+				lanState = device.lanState;
+			}
+			if (lanState != LanState::Available || lanIp.empty())
+				continue;
+			pollDevice(device.cloud.id, device.cloud.localKey, lanIp, lanProtocol, device.domoticzId, device.cloud.name);
 		}
 		return;
 	}
@@ -812,6 +832,35 @@ bool CTuyaLocal::SendSwitchCommand(const std::string &deviceId, const int unit, 
 		if (device == m_cloudDevices.end())
 			return false;
 		const std::string label = DeviceLabel(device->cloud.name, device->cloud.id);
+
+		if (m_localRefreshSeconds > 0)
+		{
+			std::string lanIp;
+			double lanProtocol = 3.3;
+			LanState lanState = LanState::Unknown;
+			{
+				std::lock_guard<std::mutex> lock(m_lanMutex);
+				lanIp = device->lanIp;
+				lanProtocol = device->lanProtocol;
+				lanState = device->lanState;
+			}
+			if (lanState == LanState::Available && !lanIp.empty())
+			{
+				CTuyaLanClient client(device->cloud.id, device->cloud.localKey, lanProtocol);
+				std::string lanError;
+				if (client.SetDP(lanIp, m_port, m_switchDp, Json::Value(value), lanError))
+				{
+					UpdateSwitch(device->domoticzId, device->cloud.name, value);
+					Log(LOG_NORM, "LAN command %s (%s, v%.1f): dp%d=%s",
+						label.c_str(), lanIp.c_str(), lanProtocol, m_switchDp, value ? "On" : "Off");
+					m_secondsToLocalRefresh = 2;
+					return true;
+				}
+				Log(LOG_ERROR, "TinyTuya LAN command failed for %s (%s, v%.1f): %s (falling back to Cloud)",
+					label.c_str(), lanIp.c_str(), lanProtocol, lanError.c_str());
+			}
+		}
+
 		std::string error;
 		if (!m_cloud || !m_cloud->SendCommand(device->cloud.id, device->switchCode, Json::Value(value), error))
 		{
@@ -820,7 +869,7 @@ bool CTuyaLocal::SendSwitchCommand(const std::string &deviceId, const int unit, 
 		}
 		UpdateSwitch(device->domoticzId, device->cloud.name, value);
 		Log(LOG_NORM, "Cloud command %s: %s=%s", label.c_str(), device->switchCode.c_str(), value ? "On" : "Off");
-		m_secondsToPoll = 1;
+		m_secondsToPoll = 10;
 		return true;
 	}
 	CTuyaLanClient client(m_deviceId, m_localKey, m_protocol);
@@ -832,7 +881,7 @@ bool CTuyaLocal::SendSwitchCommand(const std::string &deviceId, const int unit, 
 	}
 	UpdateSwitch(deviceId, m_Name, value);
 	Log(LOG_NORM, "LAN command %s (%s): dp%d=%s", m_Name.c_str(), m_address.c_str(), m_switchDp, value ? "On" : "Off");
-	m_secondsToPoll = 1;
+	m_secondsToPoll = 2;
 	return true;
 }
 
