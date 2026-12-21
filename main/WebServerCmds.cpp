@@ -4936,8 +4936,10 @@ namespace http
 						}
 						else if (pHardware->HwdType == HTYPE_MitsubishiWF)
 						{
+#ifdef WITH_HW_MITSUBISHIWF
 							MitsubishiWF* pMyHardware = dynamic_cast<MitsubishiWF*>(pHardware);
 							root["result"][ii]["version"] = pMyHardware->m_szSoftwareVersion;
+#endif
 						}
 						else if (pHardware->HwdType == HTYPE_Matter)
 						{
