@@ -8,9 +8,12 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
+
+class CTuyaLanSession;
 
 class CTuyaLocal : public CDomoticzHardwareBase
 {
@@ -60,6 +63,9 @@ private:
 		std::string lanIp;
 		double lanProtocol = 3.3;
 		LanState lanState = LanState::Unknown;
+		bool lanConnected = false;
+		std::set<int> lanSeenDps;
+		std::shared_ptr<CTuyaLanSession> lanSession;
 		std::chrono::steady_clock::time_point lastLanSuccess{};
 		int lanConsecutiveFailures = 0;
 		bool lanCoversAll = false;
@@ -73,6 +79,10 @@ private:
 	void Poll();
 	void PollCloud();
 	void PollLan();
+	void StopLanSessions();
+	void HandleLanDps(size_t deviceIndex, const Json::Value &dps, bool fullStatus);
+	void HandleLanState(size_t deviceIndex, bool connected, const std::string &error);
+	void HandleLanAlive(size_t deviceIndex);
 	void CreateDevices();
 	void EnsureDevice(const std::string &deviceId, unsigned char unit, unsigned char devType, unsigned char subType,
 		int switchType, int nValue, const char *sValue, const std::string &name, int used,

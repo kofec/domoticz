@@ -12,9 +12,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <functional>
 #include <memory>
@@ -22,7 +24,17 @@
 #include <utility>
 #include <vector>
 #ifndef _WIN32
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <unistd.h>
+#else
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #endif
 
 namespace
@@ -265,7 +277,7 @@ bool MakeCommand(unsigned int sequence, uint32_t command, const std::vector<uint
 		return PackFrame(sequence, command, payload, true, key, frame);
 	}
 
-	if (command != 3 && command != 4 && command != 5 && command != 9 && command != 16)
+	if (command != 3 && command != 4 && command != 5 && command != 16)
 	{
 		std::vector<uint8_t> encrypted;
 		if (!AesEcb(payload, key, true, true, encrypted))
@@ -372,6 +384,388 @@ bool BuildJson(const Json::Value &root, std::vector<uint8_t> &payload)
 	const std::string json = Json::writeString(builder, root);
 	payload.assign(json.begin(), json.end());
 	return !payload.empty();
+}
+
+bool BuildQueryCommand(unsigned int &sequence, const std::string &deviceId, double version,
+	const std::string &key, std::vector<uint8_t> &request)
+{
+	Json::Value query(Json::objectValue);
+	if (!Is34(version))
+	{
+		query["gwId"] = deviceId;
+		query["devId"] = deviceId;
+		query["uid"] = deviceId;
+		query["t"] = "0";
+	}
+	std::vector<uint8_t> body;
+	if (!BuildJson(query, body) && !Is34(version))
+		return false;
+	const uint32_t command = Is34(version) ? 16 : 10;
+	return MakeCommand(sequence++, command, body, version, key, request);
+}
+
+bool BuildUpdateDpsCommand(unsigned int &sequence, const std::vector<int> &updateDps, double version,
+	const std::string &key, std::vector<uint8_t> &request)
+{
+	Json::Value dpArray(Json::arrayValue);
+	for (const int dpId : updateDps)
+	{
+		if (dpId > 0)
+			dpArray.append(dpId);
+	}
+	if (dpArray.empty())
+		return false;
+	Json::Value updJson(Json::objectValue);
+	updJson["dpId"] = dpArray;
+	std::vector<uint8_t> body;
+	if (!BuildJson(updJson, body))
+		return false;
+	return MakeCommand(sequence++, 18, body, version, key, request);
+}
+
+bool BuildSetDpCommand(unsigned int &sequence, const std::string &deviceId, int dp, const Json::Value &value,
+	double version, const std::string &key, std::vector<uint8_t> &request)
+{
+	Json::Value root(Json::objectValue);
+	if (Is34(version))
+	{
+		root["protocol"] = 5;
+		root["t"] = static_cast<Json::Int64>(std::time(nullptr));
+		root["data"]["dps"][std::to_string(dp)] = value;
+	}
+	else
+	{
+		root["devId"] = deviceId;
+		root["uid"] = deviceId;
+		root["t"] = "0";
+		root["dps"][std::to_string(dp)] = value;
+	}
+	std::vector<uint8_t> body;
+	if (!BuildJson(root, body))
+		return false;
+	return MakeCommand(sequence++, Is34(version) ? 13 : 7, body, version, key, request);
+}
+
+bool BuildHeartbeatCommand(unsigned int &sequence, const std::string &deviceId, double version,
+	const std::string &key, std::vector<uint8_t> &request)
+{
+	Json::Value hb(Json::objectValue);
+	hb["gwId"] = deviceId;
+	hb["devId"] = deviceId;
+	std::vector<uint8_t> body;
+	if (!BuildJson(hb, body))
+		return false;
+	return MakeCommand(sequence++, 9, body, version, key, request);
+}
+
+class PersistentSocket
+{
+public:
+	PersistentSocket() = default;
+	~PersistentSocket() { Close(); }
+	PersistentSocket(const PersistentSocket &) = delete;
+	PersistentSocket &operator=(const PersistentSocket &) = delete;
+
+	void Close()
+	{
+#ifndef _WIN32
+		if (m_fd >= 0)
+		{
+			::close(m_fd);
+			m_fd = -1;
+		}
+#else
+		if (m_fd != INVALID_SOCKET)
+		{
+			::closesocket(m_fd);
+			m_fd = INVALID_SOCKET;
+		}
+#endif
+	}
+
+	bool IsOpen() const
+	{
+#ifndef _WIN32
+		return m_fd >= 0;
+#else
+		return m_fd != INVALID_SOCKET;
+#endif
+	}
+
+	bool Connect(const std::string &address, unsigned short port, int timeoutMs, const std::atomic<bool> &stopping)
+	{
+		Close();
+		struct addrinfo hints{};
+		hints.ai_family = AF_UNSPEC;
+		hints.ai_socktype = SOCK_STREAM;
+		struct addrinfo *res = nullptr;
+		const std::string portStr = std::to_string(port);
+		if (getaddrinfo(address.c_str(), portStr.c_str(), &hints, &res) != 0 || res == nullptr)
+			return false;
+
+		bool ok = false;
+		for (struct addrinfo *rp = res; rp != nullptr && !stopping.load(); rp = rp->ai_next)
+		{
+			const auto fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+#ifndef _WIN32
+			if (fd < 0)
+				continue;
+			const int flags = ::fcntl(fd, F_GETFL, 0);
+			if (flags >= 0)
+				::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+#else
+			if (fd == INVALID_SOCKET)
+				continue;
+			u_long nonblock = 1;
+			::ioctlsocket(fd, FIONBIO, &nonblock);
+#endif
+			m_fd = fd;
+			const int rc = ::connect(m_fd, rp->ai_addr, static_cast<int>(rp->ai_addrlen));
+			if (rc == 0)
+			{
+				ok = true;
+				break;
+			}
+#ifndef _WIN32
+			if (errno == EINPROGRESS)
+#else
+			if (WSAGetLastError() == WSAEWOULDBLOCK)
+#endif
+			{
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+				while (!stopping.load())
+				{
+					const auto now = std::chrono::steady_clock::now();
+					if (now >= deadline)
+						break;
+					const int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+					const int waitMs = std::min(100, std::max(1, rem));
+					struct pollfd pfd{};
+					pfd.fd = m_fd;
+					pfd.events = POLLOUT;
+#ifndef _WIN32
+					const int pr = ::poll(&pfd, 1, waitMs);
+#else
+					const int pr = ::WSAPoll(&pfd, 1, waitMs);
+#endif
+					if (pr > 0)
+					{
+						int soErr = 0;
+						socklen_t len = sizeof(soErr);
+						if (::getsockopt(m_fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&soErr), &len) == 0 && soErr == 0)
+							ok = true;
+						break;
+					}
+					if (pr < 0)
+					{
+#ifndef _WIN32
+						if (errno == EINTR)
+							continue;
+#endif
+						break;
+					}
+				}
+				if (ok)
+					break;
+			}
+			Close();
+		}
+		freeaddrinfo(res);
+		if (!ok)
+		{
+			Close();
+			return false;
+		}
+		int one = 1;
+		::setsockopt(m_fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&one), sizeof(one));
+		::setsockopt(m_fd, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char *>(&one), sizeof(one));
+		return true;
+	}
+
+	int WaitReadable(int timeoutMs) const
+	{
+		if (!IsOpen())
+			return -1;
+		struct pollfd pfd{};
+		pfd.fd = m_fd;
+		pfd.events = POLLIN;
+#ifndef _WIN32
+		const int pr = ::poll(&pfd, 1, timeoutMs);
+		if (pr < 0)
+			return (errno == EINTR) ? 0 : -1;
+#else
+		const int pr = ::WSAPoll(&pfd, 1, timeoutMs);
+		if (pr < 0)
+			return -1;
+#endif
+		if (pr == 0)
+			return 0;
+		if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+			return (pfd.revents & POLLIN) ? 1 : -1;
+		return (pfd.revents & POLLIN) ? 1 : 0;
+	}
+
+	bool SendAll(const std::vector<uint8_t> &data, int timeoutMs, const std::atomic<bool> &stopping)
+	{
+		if (!IsOpen())
+			return false;
+		size_t sent = 0;
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+		while (sent < data.size() && !stopping.load())
+		{
+			const auto now = std::chrono::steady_clock::now();
+			if (now >= deadline)
+				return false;
+			const int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+			struct pollfd pfd{};
+			pfd.fd = m_fd;
+			pfd.events = POLLOUT;
+#ifndef _WIN32
+			const int pr = ::poll(&pfd, 1, std::min(100, std::max(1, rem)));
+			if (pr < 0)
+			{
+				if (errno == EINTR)
+					continue;
+				return false;
+			}
+#else
+			const int pr = ::WSAPoll(&pfd, 1, std::min(100, std::max(1, rem)));
+			if (pr < 0)
+				return false;
+#endif
+			if (pr == 0)
+				continue;
+			if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+				return false;
+#ifndef _WIN32
+			const ssize_t n = ::send(m_fd, reinterpret_cast<const char *>(data.data() + sent), data.size() - sent, MSG_NOSIGNAL);
+			if (n < 0)
+			{
+				if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+					continue;
+				return false;
+			}
+#else
+			const int n = ::send(m_fd, reinterpret_cast<const char *>(data.data() + sent), static_cast<int>(data.size() - sent), 0);
+			if (n < 0)
+			{
+				if (WSAGetLastError() == WSAEWOULDBLOCK)
+					continue;
+				return false;
+			}
+#endif
+			if (n == 0)
+				return false;
+			sent += static_cast<size_t>(n);
+		}
+		return sent == data.size();
+	}
+
+	bool RecvExact(uint8_t *buf, size_t size, int timeoutMs, const std::atomic<bool> &stopping)
+	{
+		if (!IsOpen())
+			return false;
+		size_t got = 0;
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+		while (got < size && !stopping.load())
+		{
+			const auto now = std::chrono::steady_clock::now();
+			if (now >= deadline)
+				return false;
+			const int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+			const int pr = WaitReadable(std::min(100, std::max(1, rem)));
+			if (pr < 0)
+				return false;
+			if (pr == 0)
+				continue;
+#ifndef _WIN32
+			const ssize_t n = ::recv(m_fd, reinterpret_cast<char *>(buf + got), size - got, 0);
+			if (n < 0)
+			{
+				if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+					continue;
+				return false;
+			}
+#else
+			const int n = ::recv(m_fd, reinterpret_cast<char *>(buf + got), static_cast<int>(size - got), 0);
+			if (n < 0)
+			{
+				if (WSAGetLastError() == WSAEWOULDBLOCK)
+					continue;
+				return false;
+			}
+#endif
+			if (n == 0)
+				return false;
+			got += static_cast<size_t>(n);
+		}
+		return got == size;
+	}
+
+	bool ReceiveFrame(bool useHmac, const std::string &key, TuyaFrame &response, int timeoutMs, const std::atomic<bool> &stopping)
+	{
+		std::array<uint8_t, TUYA_HEADER_SIZE> header{};
+		if (!RecvExact(header.data(), header.size(), timeoutMs, stopping) || Get32(header.data()) != TUYA_PREFIX)
+			return false;
+		const uint32_t length = Get32(header.data() + 12);
+		if (length < (useHmac ? 36 : 8) || length > TUYA_MAX_PAYLOAD)
+			return false;
+		std::vector<uint8_t> frame(header.begin(), header.end());
+		const size_t oldSize = frame.size();
+		frame.resize(oldSize + length);
+		if (!RecvExact(frame.data() + oldSize, length, timeoutMs, stopping))
+			return false;
+		return UnpackFrame(frame, useHmac, key, response);
+	}
+
+private:
+#ifndef _WIN32
+	int m_fd = -1;
+#else
+	SOCKET m_fd = INVALID_SOCKET;
+#endif
+};
+
+bool NegotiateSessionSock(PersistentSocket &sock, unsigned int &sequence, const std::string &localKey,
+	std::string &sessionKey, const std::atomic<bool> &stopping)
+{
+	std::vector<uint8_t> localNonce(16);
+	if (RAND_bytes(localNonce.data(), static_cast<int>(localNonce.size())) != 1)
+		return false;
+	std::vector<uint8_t> request;
+	if (!MakeCommand(sequence++, 3, localNonce, 3.4, localKey, request) || !sock.SendAll(request, 4000, stopping))
+		return false;
+	TuyaFrame response;
+	bool gotNonEmpty = false;
+	for (int i = 0; i < 2; ++i)
+	{
+		if (!sock.ReceiveFrame(true, localKey, response, 4000, stopping))
+			return false;
+		if (!response.payload.empty())
+		{
+			gotNonEmpty = true;
+			break;
+		}
+	}
+	if (!gotNonEmpty)
+		return false;
+	std::vector<uint8_t> remoteNonce;
+	if (!DecodeSessionKeyResponse(localKey, response, localNonce, remoteNonce))
+		return false;
+	std::vector<uint8_t> remoteMac;
+	if (!HmacSha256(localKey, remoteNonce.data(), remoteNonce.size(), remoteMac))
+		return false;
+	request.clear();
+	if (!MakeCommand(sequence++, 5, remoteMac, 3.4, localKey, request) || !sock.SendAll(request, 4000, stopping))
+		return false;
+	std::vector<uint8_t> sharedNonce(16);
+	for (size_t i = 0; i < sharedNonce.size(); ++i)
+		sharedNonce[i] = localNonce[i] ^ remoteNonce[i];
+	std::vector<uint8_t> encrypted;
+	if (!AesEcb(sharedNonce, localKey, true, false, encrypted) || encrypted.size() != 16)
+		return false;
+	sessionKey = String(encrypted);
+	return true;
 }
 
 std::string UdpBroadcastKey()
@@ -752,4 +1146,342 @@ std::map<std::string, TuyaLanDevice> CTuyaLanClient::Discover(int timeoutSeconds
 	}
 
 	return discovered;
+}
+
+CTuyaLanSession::CTuyaLanSession(std::string deviceId, std::string localKey, std::string address, unsigned short port,
+	double protocolVersion, int refreshSeconds, std::vector<int> updateDps,
+	DpsCallback onDps, StateCallback onState, AliveCallback onAlive)
+	: m_deviceId(std::move(deviceId)), m_localKey(std::move(localKey)), m_address(std::move(address)),
+	  m_port(port ? port : 6668), m_protocolVersion(protocolVersion), m_refreshSeconds(std::max(15, refreshSeconds)),
+	  m_updateDps(std::move(updateDps)), m_onDps(std::move(onDps)), m_onState(std::move(onState)), m_onAlive(std::move(onAlive))
+{
+}
+
+CTuyaLanSession::~CTuyaLanSession()
+{
+	Stop();
+}
+
+void CTuyaLanSession::Start()
+{
+	if (m_thread.joinable())
+		return;
+	m_stopping.store(false);
+	m_thread = std::thread(&CTuyaLanSession::Run, this);
+}
+
+void CTuyaLanSession::Stop()
+{
+	m_stopping.store(true);
+	{
+		std::lock_guard<std::mutex> lock(m_cmdMutex);
+		if (m_pendingCmd.active && !m_pendingCmd.done)
+		{
+			m_pendingCmd.ok = false;
+			m_pendingCmd.done = true;
+			m_pendingCmd.error = "Tuya LAN session stopped";
+		}
+	}
+	m_cmdCv.notify_all();
+	if (m_thread.joinable())
+		m_thread.join();
+	m_connected.store(false);
+}
+
+bool CTuyaLanSession::SetDP(int dp, const Json::Value &value, std::string &error)
+{
+	if (dp < 1)
+	{
+		error = "Invalid Tuya DP";
+		return false;
+	}
+	std::lock_guard<std::mutex> callLock(m_cmdCallMutex);
+	if (!m_connected.load() || m_stopping.load())
+	{
+		error = "Tuya LAN session is not connected";
+		return false;
+	}
+	std::unique_lock<std::mutex> lock(m_cmdMutex);
+	m_pendingCmd = PendingCommand{};
+	m_pendingCmd.active = true;
+	m_pendingCmd.dp = dp;
+	m_pendingCmd.value = value;
+	const bool completed = m_cmdCv.wait_for(lock, std::chrono::seconds(4), [this]() {
+		return m_pendingCmd.done || m_stopping.load();
+	});
+	const bool ok = completed && m_pendingCmd.ok;
+	if (!ok)
+		error = m_pendingCmd.error.empty() ? "Tuya LAN command timed out" : m_pendingCmd.error;
+	m_pendingCmd = PendingCommand{};
+	return ok;
+}
+
+void CTuyaLanSession::Run()
+{
+	if (m_deviceId.empty() || m_localKey.size() != 16 || (m_protocolVersion != 3.3 && m_protocolVersion != 3.4) || m_address.empty())
+		return;
+
+	const auto sleepInterruptible = [this](int seconds) {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+		while (!m_stopping.load() && std::chrono::steady_clock::now() < deadline)
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	};
+
+	const auto failPendingCmd = [this](const std::string &reason) {
+		bool notify = false;
+		{
+			std::lock_guard<std::mutex> lock(m_cmdMutex);
+			if (m_pendingCmd.active && !m_pendingCmd.done)
+			{
+				m_pendingCmd.ok = false;
+				m_pendingCmd.done = true;
+				m_pendingCmd.error = reason;
+				notify = true;
+			}
+		}
+		if (notify)
+			m_cmdCv.notify_all();
+	};
+
+	int reconnectDelaySec = 5;
+	bool reportedInitialFail = false;
+
+	while (!m_stopping.load())
+	{
+		PersistentSocket sock;
+		unsigned int sequence = 1;
+		std::string key = m_localKey;
+		std::string error;
+
+		if (!sock.Connect(m_address, m_port, 4000, m_stopping))
+		{
+			if (m_stopping.load())
+				break;
+			error = "Connection to the Tuya device failed";
+			if (!reportedInitialFail && m_onState)
+			{
+				reportedInitialFail = true;
+				m_onState(false, error);
+			}
+			sleepInterruptible(reconnectDelaySec);
+			reconnectDelaySec = std::min(60, reconnectDelaySec * 2);
+			continue;
+		}
+
+		if (Is34(m_protocolVersion) && !NegotiateSessionSock(sock, sequence, m_localKey, key, m_stopping))
+		{
+			sock.Close();
+			if (m_stopping.load())
+				break;
+			error = "Tuya 3.4 session-key negotiation failed";
+			if (!reportedInitialFail && m_onState)
+			{
+				reportedInitialFail = true;
+				m_onState(false, error);
+			}
+			sleepInterruptible(reconnectDelaySec);
+			reconnectDelaySec = std::min(60, reconnectDelaySec * 2);
+			continue;
+		}
+
+		m_connected.store(true);
+		reconnectDelaySec = 5;
+		reportedInitialFail = false;
+		if (m_onState)
+			m_onState(true, std::string());
+
+		const auto connectedAt = std::chrono::steady_clock::now();
+		auto lastRx = connectedAt;
+		auto nextHeartbeat = connectedAt + std::chrono::seconds(20);
+		auto nextRefresh = connectedAt + std::chrono::seconds(m_refreshSeconds);
+		bool pendingFullQuery = false;
+		std::chrono::steady_clock::time_point fullQueryAt{};
+		std::chrono::steady_clock::time_point cmdSentAt{};
+		const uint32_t queryCmd = Is34(m_protocolVersion) ? 16 : 10;
+		const uint32_t controlCmd = Is34(m_protocolVersion) ? 13 : 7;
+		std::string disconnectReason;
+
+		// Initial status refresh right after connect
+		{
+			std::vector<uint8_t> req;
+			if (!m_updateDps.empty() && BuildUpdateDpsCommand(sequence, m_updateDps, m_protocolVersion, key, req))
+			{
+				if (!sock.SendAll(req, 4000, m_stopping))
+					disconnectReason = "Initial UPDATEDPS send failed";
+				else
+				{
+					pendingFullQuery = true;
+					fullQueryAt = connectedAt + std::chrono::milliseconds(250);
+				}
+			}
+			else if (!BuildQueryCommand(sequence, m_deviceId, m_protocolVersion, key, req) || !sock.SendAll(req, 4000, m_stopping))
+			{
+				disconnectReason = "Initial status query send failed";
+			}
+		}
+
+		while (!m_stopping.load() && disconnectReason.empty())
+		{
+			const auto now = std::chrono::steady_clock::now();
+
+			// 1. Dispatch or timeout queued SetDP command
+			bool sendCmd = false;
+			int cmdDp = 1;
+			Json::Value cmdVal;
+			bool cmdTimedOut = false;
+			{
+				std::lock_guard<std::mutex> lock(m_cmdMutex);
+				if (m_pendingCmd.active && !m_pendingCmd.sent && !m_pendingCmd.done)
+				{
+					sendCmd = true;
+					cmdDp = m_pendingCmd.dp;
+					cmdVal = m_pendingCmd.value;
+					m_pendingCmd.sent = true;
+				}
+				else if (m_pendingCmd.active && m_pendingCmd.sent && !m_pendingCmd.done &&
+					(now - cmdSentAt) >= std::chrono::milliseconds(3000))
+				{
+					m_pendingCmd.ok = false;
+					m_pendingCmd.done = true;
+					m_pendingCmd.error = "Tuya command was not acknowledged";
+					cmdTimedOut = true;
+				}
+			}
+			if (cmdTimedOut)
+			{
+				m_cmdCv.notify_all();
+				disconnectReason = "Command acknowledgement timeout";
+				break;
+			}
+			if (sendCmd)
+			{
+				std::vector<uint8_t> req;
+				if (!BuildSetDpCommand(sequence, m_deviceId, cmdDp, cmdVal, m_protocolVersion, key, req) ||
+					!sock.SendAll(req, 4000, m_stopping))
+				{
+					failPendingCmd("Failed to send Tuya LAN command");
+					disconnectReason = "Command send failed";
+					break;
+				}
+				cmdSentAt = now;
+				nextHeartbeat = now + std::chrono::seconds(20);
+			}
+
+			// 2. Follow-up full query shortly after UPDATEDPS
+			if (pendingFullQuery && now >= fullQueryAt)
+			{
+				pendingFullQuery = false;
+				std::vector<uint8_t> req;
+				if (!BuildQueryCommand(sequence, m_deviceId, m_protocolVersion, key, req) ||
+					!sock.SendAll(req, 4000, m_stopping))
+				{
+					disconnectReason = "Status query send failed";
+					break;
+				}
+				nextHeartbeat = now + std::chrono::seconds(20);
+			}
+
+			// 3. Periodic full status refresh
+			if (now >= nextRefresh)
+			{
+				nextRefresh = now + std::chrono::seconds(m_refreshSeconds);
+				nextHeartbeat = now + std::chrono::seconds(20);
+				std::vector<uint8_t> req;
+				if (!m_updateDps.empty() && BuildUpdateDpsCommand(sequence, m_updateDps, m_protocolVersion, key, req))
+				{
+					if (!sock.SendAll(req, 4000, m_stopping))
+					{
+						disconnectReason = "UPDATEDPS send failed";
+						break;
+					}
+					pendingFullQuery = true;
+					fullQueryAt = now + std::chrono::milliseconds(250);
+				}
+				else if (!BuildQueryCommand(sequence, m_deviceId, m_protocolVersion, key, req) ||
+					!sock.SendAll(req, 4000, m_stopping))
+				{
+					disconnectReason = "Status query send failed";
+					break;
+				}
+			}
+
+			// 4. Keep-alive heartbeat every 20 s (devices drop idle TCP ~30 s)
+			if (now >= nextHeartbeat)
+			{
+				nextHeartbeat = now + std::chrono::seconds(20);
+				std::vector<uint8_t> req;
+				if (!BuildHeartbeatCommand(sequence, m_deviceId, m_protocolVersion, key, req) ||
+					!sock.SendAll(req, 4000, m_stopping))
+				{
+					disconnectReason = "Heartbeat send failed";
+					break;
+				}
+			}
+
+			// 5. Dead-connection watchdog (no frames/heartbeat ACKs for > 65 s)
+			if ((now - lastRx) >= std::chrono::seconds(65))
+			{
+				disconnectReason = "No response to LAN heartbeats";
+				break;
+			}
+
+			// 6. Wait for incoming frames (50 ms tick keeps Stop/SetDP responsive)
+			const int ready = sock.WaitReadable(50);
+			if (ready < 0)
+			{
+				disconnectReason = "Peer closed connection";
+				break;
+			}
+			if (ready == 0)
+				continue;
+
+			TuyaFrame frame;
+			if (!sock.ReceiveFrame(Is34(m_protocolVersion), key, frame, 4000, m_stopping))
+			{
+				if (!m_stopping.load())
+					disconnectReason = "Connection closed or invalid frame";
+				break;
+			}
+			lastRx = std::chrono::steady_clock::now();
+			if (m_onAlive)
+				m_onAlive();
+
+			Json::Value frameDps;
+			const bool decoded = !frame.payload.empty() && DecodeStatus(m_protocolVersion, key, frame.payload, frameDps);
+
+			// Complete pending SetDP command on control ACK or matching DP push
+			{
+				bool notify = false;
+				{
+					std::lock_guard<std::mutex> lock(m_cmdMutex);
+					if (m_pendingCmd.active && m_pendingCmd.sent && !m_pendingCmd.done)
+					{
+						const std::string dpKey = std::to_string(m_pendingCmd.dp);
+						if (frame.command == controlCmd || (decoded && frameDps.isObject() && frameDps.isMember(dpKey)))
+						{
+							m_pendingCmd.ok = true;
+							m_pendingCmd.done = true;
+							notify = true;
+						}
+					}
+				}
+				if (notify)
+					m_cmdCv.notify_all();
+			}
+
+			if (decoded && frameDps.isObject() && !frameDps.empty() && m_onDps)
+				m_onDps(frameDps, frame.command == queryCmd);
+		}
+
+		sock.Close();
+		m_connected.store(false);
+		failPendingCmd(disconnectReason.empty() ? "Tuya LAN connection closed" : disconnectReason);
+		if (!m_stopping.load() && m_onState)
+			m_onState(false, disconnectReason);
+		if (!m_stopping.load())
+		{
+			sleepInterruptible(reconnectDelaySec);
+			reconnectDelaySec = std::min(60, reconnectDelaySec * 2);
+		}
+	}
 }
